@@ -1,16 +1,18 @@
 # ZotLink
 
-[![release](https://img.shields.io/badge/release-v0.8.0-blue)](https://github.com/Yihtsy/ZotLink/releases/tag/v0.8.0)
+[![release](https://img.shields.io/badge/release-v0.9.0-blue)](https://github.com/Yihtsy/ZotLink/releases/tag/v0.9.0)
 [![license](https://img.shields.io/badge/license-MIT-orange)](LICENSE)
-[![Zotero](https://img.shields.io/badge/Zotero-10-red)](https://www.zotero.org/)
+[![Zotero](https://img.shields.io/badge/Zotero-10%E2%80%9311-red)](https://www.zotero.org/)
 
-ZotLink is a Windows attachment manager for Zotero 10 users who prefer linked attachments and keep their PDFs in ordinary folders.
+ZotLink is a Windows attachment manager for Zotero 10 and 11 users who prefer linked attachments and keep their PDFs in ordinary folders.
 
-ZotLink 是一个面向 Zotero 10 的 Windows 链接附件管理插件，服务于喜欢将 PDF 保存在普通文件夹中的用户。
+ZotLink 是一个面向 Zotero 10 和 11 的 Windows 链接附件管理插件，服务于喜欢将 PDF 保存在普通文件夹中的用户。
 
 In line with Obsidian's file-first philosophy, ZotLink follows one guiding principle: your literature files should remain understandable, portable, and independently usable, even in a future where Zotero and/or ZotLink are no longer part of your workflow.
 
 与 Obsidian 的文件优先理念一致，ZotLink 坚持一个总的指导原则：即使未来 Zotero 和/或 ZotLink 不再是工作流程的一部分，文献文件也应当始终清晰、可迁移、可独立使用。
+
+[0.9.0 release notes 更新说明](RELEASE_NOTES_0.9.0.md) · [Local AI integration 本地 AI 调用指南](AI_INTEGRATION.md)
 
 ## Highlights 核心特性
 
@@ -20,11 +22,11 @@ In line with Obsidian's file-first philosophy, ZotLink follows one guiding princ
 
    同时记录 Windows 机内码与附件路径，修复外部改名或移动造成的附件脱钩。
 
-2. **Collection-Aware File Moves 文件随分类移动**
+2. **Two-Way Folder Sync 文件夹与分类双向同步**
 
-   Move files and folder trees with collection changes, including renames, merges and retries for temporarily locked files.
+   Create, rename or move collections in Zotero to update folders. Rename or move linked folders in Explorer to update collections and attachment paths.
 
-   文件及完整目录树随分类变化而移动，支持分类改名、目录合并及文件占用后的自动重试。
+   在 Zotero 中新建、改名或移动分类，文件夹随之更新。在资源管理器中改名或移动已关联的文件夹，分类和附件路径也会更新。
 
 3. **Multi-Collection Shortcut Mirrors 多重分类与快捷方式分身**
 
@@ -80,15 +82,23 @@ Details: [manual C1-C7](USER_MANUAL.md#c-机内码索引与链接修复).
 
 详细说明：[手册 C1-C7](USER_MANUAL.md#c-机内码索引与链接修复)。
 
-### 2. Collection-Aware File Moves 文件随分类移动
+While Zotero is running, ZotLink watches the attachment root for renames and moves of indexed files, including moves of shortcut mirrors. At startup it checks file and folder IDs for changes made while Zotero was closed.
 
-ZotLink moves rather than copies files within the same volume to preserve file identity. Collection moves and renames carry the mapped folder tree, including files not cataloged in Zotero. Folder merges remove the source only when it is confirmed empty; blocked moves are queued for retry. PDFs copied into Zotero storage can also be moved into the linked-file workflow.
+Zotero 运行时，ZotLink 监听附件根目录内已索引文件的改名与移动，分身移动也会同步分类归属。启动时按机内码核对关闭期间的文件和文件夹路径变化。
 
-ZotLink 在同一卷内采用移动而非复制来保留文件身份。分类移动或改名时，对应完整目录树随之调整，包括尚未纳入 Zotero 的文件；目录合并仅在确认源目录为空后清理，遇到文件占用则排队重试。复制进入 Zotero storage 的 PDF 也可转入链接附件流程。
+### 2. Two-Way Folder Sync 文件夹与分类双向同步
 
-Details: [manual A1-A5](USER_MANUAL.md#a-附件放置与移动).
+Deleting a collection only removes empty folders. Syncing folder or PDF deletions from Explorer to the Zotero trash requires separate opt-ins. Both are off by default.
 
-详细说明：[手册 A1-A5](USER_MANUAL.md#a-附件放置与移动)。
+删除分类时只清理空文件夹。从 Windows 删除文件夹或 PDF 时，可分别开启向 Zotero 回收站同步的选项，两项默认均关闭。
+
+New collections and subcollections automatically create their corresponding folders, even before any literature is added. ZotLink moves rather than copies files within the same volume to preserve file identity. Collection moves and renames carry the mapped folder tree, including files not cataloged in Zotero. Folder merges remove the source only when it is confirmed empty; blocked moves are queued for retry. PDFs copied into Zotero storage can also be moved into the linked-file workflow.
+
+新建分类或子分类后，对应文件夹自动创建，无需先添加文献。ZotLink 在同一卷内采用移动而非复制来保留文件身份。分类移动或改名时，对应完整目录树随之调整，包括尚未纳入 Zotero 的文件；目录合并仅在确认源目录为空后清理，遇到文件占用则排队重试。复制进入 Zotero storage 的 PDF 也可转入链接附件流程。
+
+Details: [manual A1-A6](USER_MANUAL.md#a-附件放置与移动).
+
+详细说明：[手册 A1-A6](USER_MANUAL.md#a-附件放置与移动)。
 
 ### 3. Multi-Collection Shortcut Mirrors 多重分类与快捷方式分身
 
@@ -120,17 +130,29 @@ Details: [manual E1-E9](USER_MANUAL.md#e-文件夹导入与文库重建).
 
 ### 5. PDF Processing and Windows Tools PDF 处理与 Windows 工具
 
-Write or correct DOI/DOI URL metadata, align page labels, and adjust PDF viewer preferences. For renaming, use Zotero's customizable field template or opt into ZotLink's fixed `Authors Year Main title  Subtitle` form. Single-file automatic operations and bulk update options are independently configured.
+Write or correct DOI/DOI URL metadata, recover a missing DOI from a valid doiURL, align page labels, and adjust PDF viewer preferences. An existing DOI takes priority when the fields conflict. For renaming, use Zotero's customizable field template or set a shared ZotLink template for Windows and Zotero, defaulting to `ca% y% t% [lt%]`. Single-file automatic operations and bulk update options are independently configured.
 
-支持写入或纠正 DOI/DOI URL 元数据、对齐页面标签及调整 PDF 查看设置。改名可选择 Zotero 自带的字段组合模板，或勾选 ZotLink 固定的 `作者引用形式 年份 主标题  副标题` 规则。单文件自动处理与全库更新选项独立设置。
+支持写入或纠正 DOI/DOI URL 元数据、从有效 doiURL 补全缺失 DOI、对齐页面标签及调整 PDF 查看设置；字段冲突时仍以已有 DOI 为准。改名可选择 Zotero 自带的字段组合模板，或设置 Windows 右键和 Zotero 共用的 ZotLink 模板，默认为 `ca% y% t% [lt%]`。单文件自动处理与全库更新选项独立设置。
+
+Local AI assistants with permission to run commands can use ZotLink to preview PDF filenames, update metadata and request imports. See the [AI integration guide](AI_INTEGRATION.md).
+
+获准执行本地命令的 AI 助手可通过 ZotLink 预览 PDF 文件名、更新元数据并请求导入。详见 [AI 调用指南](AI_INTEGRATION.md)。
+
+With Zotero running, right-click one PDF under the attachment root and choose **Add PDF to Zotero** to link it in the matching collection. You can also locate an existing item or collection directly from Explorer.
+
+Zotero 运行时，在附件根目录内右键单个 PDF，选择 **Add PDF to Zotero** 即可按所在文件夹录入链接附件。也可从资源管理器直接定位已有条目或分类。
 
 Installing ZotLink also registers PDF context commands in Windows: **Update DOI metadata only**, **Rename article/book**, and **Align PDF page labels**. These run without Zotero, using Python and the dependencies listed in the manual. Article history extraction and its fields are handled separately by ZotFields.
 
 安装后还会注册 Windows PDF 右键命令：**Update DOI metadata only**、**Rename article/book** 和 **Align PDF page labels**。这些命令无需 Zotero 运行，但需要 Python 及手册列出的依赖。文章投稿历史提取及其字段由 ZotFields 独立负责。
 
-Details: [manual D](USER_MANUAL.md#d-pdf-元数据与文件处理), [G](USER_MANUAL.md#g-设置快捷键与全库更新) and [I](USER_MANUAL.md#i-windows-pdf-右键工具).
+Windows renaming checks DOI metadata first. When it is absent, a PDF with both **cnkiDbcode** and **cnkiFilename** uses CNKI before searching page text. An existing DOI with no usable citation can also fall back to CNKI; successful DOI results are never replaced, and failed CNKI records leave the PDF unchanged.
 
-详细说明：[手册 D](USER_MANUAL.md#d-pdf-元数据与文件处理)、[G](USER_MANUAL.md#g-设置快捷键与全库更新) 和 [I](USER_MANUAL.md#i-windows-pdf-右键工具)。
+Windows 改名先检查 DOI 元数据；缺少时，若 PDF Info 同时包含 **cnkiDbcode** 和 **cnkiFilename**，优先使用 CNKI，不先扫描正文。已有 DOI 但题录不可用时也可回退 CNKI；成功的 DOI 题录不会被替换，CNKI 失败时不修改文件。
+
+Details: [manual D](USER_MANUAL.md#d-pdf-元数据与文件处理), [G](USER_MANUAL.md#g-设置快捷键与全库更新) and [I1-I5](USER_MANUAL.md#i-windows-pdf-右键工具).
+
+详细说明：[手册 D](USER_MANUAL.md#d-pdf-元数据与文件处理)、[G](USER_MANUAL.md#g-设置快捷键与全库更新) 和 [I1-I5](USER_MANUAL.md#i-windows-pdf-右键工具)。
 
 ### 6. Quick Literature Links 快速复制文献链接
 

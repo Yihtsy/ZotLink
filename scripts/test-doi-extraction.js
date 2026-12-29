@@ -48,6 +48,31 @@ try {
 	if (actual !== expected) {
 		throw new Error(`Expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`);
 	}
+	const assert = require("assert");
+	const context = { PathUtils: { filename: path.basename }, Zotero: {
+		Item: class { setField(k,v){ this[k]=v; } getField(k){ return this[k]; } }
+	} };
+	require("vm").runInNewContext(source, context);
+	const plugin = context.Zotero.ZotLink;
+	for (const doi of ["10.1044/1058-0360(2006/005)", "10.1044/1058-0360(2012/11-0035)",
+		"10.1000/a(b(c))", "10.3389/fpsyg.2021.643120"]) {
+		for (const suffix of ["", ").", ")/S/URI"]) {
+			const value = doi + suffix;
+			const field = suffix === ")." ? "/doiURL" : "/doi";
+			execFileSync("C:\\Windows\\py.exe", ["-3", "-c",
+				"import pikepdf,sys;p=pikepdf.Pdf.new();p.add_blank_page();p.docinfo[sys.argv[2]]=sys.argv[3];p.save(sys.argv[1]);p.close()",
+				pdfPath, field, field === "/doiURL" ? "https://doi.org/" + value : value]);
+			execFileSync("C:\\Windows\\py.exe", ["-3", extractorPath, pdfPath, outputPath]);
+			assert.equal(fs.readFileSync(outputPath, "utf8").trim(), "doi\t" + doi);
+			assert.equal(plugin.normalizeDOI(value), doi);
+			const id = {type:"doi", value};
+			const attempts = plugin.getIdentifierLookupAttempts(id);
+			assert.equal(attempts[0], doi);
+			assert.equal(attempts[1].DOI, doi);
+			assert.equal(plugin.createItemFromTranslatedMetadata(null, id, pdfPath).DOI, doi);
+		}
+	}
+	console.log("12 DOI delimiter cases passed");
 	console.log(`DOI extraction regression passed: ${actual}`);
 }
 finally {

@@ -3,12 +3,12 @@
     "zotlink@example.com": {
       "updates": [
         {
-          "version": "0.8.0",
-          "update_link": "https://github.com/Yihtsy/ZotLink/releases/download/v0.8.0/zotlink-0.8.0.xpi",
+          "version": "0.9.0",
+          "update_link": "https://github.com/Yihtsy/ZotLink/releases/download/v0.9.0/zotlink-0.9.0.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "10.0",
-              "strict_max_version": "10.0.*"
+              "strict_max_version": "11.*"
             }
           }
         }

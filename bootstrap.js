@@ -55,3 +55,11 @@ function onMainWindowLoad({ window }) {
 function onMainWindowUnload({ window }) {
 	Zotero.ZotLink?.onMainWindowUnload(window);
 }
+
+function onLibraryViewLoad({ window, libraryView }) {
+    Zotero.ZotLink?.registerCollectionRenameHooks(window, libraryView);
+}
+
+function onLibraryViewUnload({ libraryView }) {
+    Zotero.ZotLink?.unregisterCollectionRenameHooks(libraryView);
+}

@@ -15,7 +15,7 @@ import pikepdf
 from pypdf import PdfReader
 
 from .crossref import fetch_crossref_item
-from .pdf import extract_doi
+from .pdf import extract_pdf_doi
 from .pdf import commit_pdf
 
 ExtraPlacement = Literal["auto", "front", "back", "split"]
@@ -395,7 +395,7 @@ def _write_with_page_label_plan(path: Path, plan: PageLabelPlan, *, dry_run: boo
     try:
         with pikepdf.Pdf.open(path) as pdf:
             pdf.Root.PageLabels = pikepdf.Dictionary({"/Nums": nums})
-            pdf.save(tmp_path)
+            pdf.save(tmp_path, fix_metadata_version=False)
         commit_pdf(path, tmp_path)
     finally:
         if tmp_path.exists():
@@ -420,7 +420,7 @@ def update_pdf_page_labels_from_crossref(
     skipped.
     """
     path = Path(path)
-    doi = doi or extract_doi(path, max_pages=max_pages)
+    doi = doi or extract_pdf_doi(path, max_pages=max_pages)
     if not doi and crossref_item is None:
         return None
 

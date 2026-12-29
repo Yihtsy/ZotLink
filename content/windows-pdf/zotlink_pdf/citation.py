@@ -11,7 +11,7 @@ from .publishers import publisher_for_doi, publisher_for_name
 
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WHITESPACE_RE = re.compile(r"\s+")
-MAX_PATH_LENGTH = 280
+MAX_PATH_LENGTH = 259
 MAX_FILENAME_LENGTH = 255
 
 
@@ -148,6 +148,38 @@ def item_year(item: dict, *, doi: str | None = None, publisher: str | None = Non
     return "n.d."
 
 
+def document_title(item, doi):
+    """Return the matching record's complete title without filename filtering."""
+    import html
+    import re
+
+    if not doi or not isinstance(item, dict) or str(item.get("DOI", "")).strip().casefold() != doi.strip().casefold():
+        return None
+
+    def text(key):
+        value = item.get(key)
+        if isinstance(value, list):
+            value = next((v for v in value if isinstance(v, str) and v.strip()), "")
+        if not isinstance(value, str):
+            return ""
+        plain = re.sub(r"</?[a-zA-Z][\w:.-]*(?:\s+[^<>]*)?/?>", "", value)
+        return " ".join(html.unescape(plain).split())
+
+    main, sub = text("title"), text("subtitle")
+    if not main or main.casefold() in {"untitled", "[no title]", "no title"}:
+        return None
+    if not sub or main.casefold() == sub.casefold():
+        return main
+    if re.search(r"(?:[\s:：—–-])" + re.escape(sub) + r"$", main, re.I):
+        return main
+    sub = sub.lstrip(":： ").strip()
+    if not sub:
+        return main
+    end = main.rstrip("”’\"'）)]")
+    separator = " " if end.endswith(("?", "？", "!", "！", ".", "。", "…", ":", "：", "—", "–", ";", "；")) else ": "
+    return main + separator + sub
+
+
 def item_title(item: dict) -> str:
     return clean_filename_piece(_strip_markup(_first_text(item.get("title"))) or "Untitled")
 
@@ -171,7 +203,7 @@ def _edition_suffix(item: dict) -> str:
         edition = int(edition_number)
     except (TypeError, ValueError):
         return ""
-    if edition == 1:
+    if edition in (0, 1):
         return ""
     if edition == 2:
         return " (2nd ed.)"
@@ -194,137 +226,83 @@ def _doc_type(item: dict) -> str | None:
     return item.get("type")
 
 
-def _build_filename_stem(
-    item: dict,
-    *,
-    doi: str | None,
-    publisher: str | None,
-    document_type: str | None,
-    year_override: int | str | None,
-    use_full_title: bool,
-    split_inline_title: bool = False,
-) -> str | None:
-    author = _people_cite_form(item.get("author") or [])
-    editor = editor_label(item)
-    year = str(year_override) if year_override is not None else item_year(item, doi=doi, publisher=publisher, document_type=document_type)
+DEFAULT_TEMPLATE = "ca% y% t% [lt%]"
+PLAIN_TEMPLATE = "ca% y% t%"
+TOKEN = re.compile(r"ca%|fa%|lt%|y%|t%")
+
+
+def path_units(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+def validate_template(template: str) -> str:
+    template = unicodedata.normalize("NFKC", template).strip()
+    if (not TOKEN.search(template) or "%" in TOKEN.sub("", template)
+            or INVALID_FILENAME_CHARS.search(template) or template.lower().endswith(".pdf")):
+        raise ValueError("命名模板无效，请使用 ca%、fa%、y%、t%、lt%，不填扩展名")
+    return template
+
+
+def render_filename(template, *, parent, ca, fa, year, title, subtitle="", code=None,
+                    edition="", extension=".pdf", current=None, max_path_chars=MAX_PATH_LENGTH):
+    template = validate_template(template)
+    if "lt%" in template and not code:
+        raise ValueError("文献类型无法映射，请检查题录或移除 lt%")
+    fields = {"ca%": ca, "fa%": fa, "y%": str(year), "lt%": code}
+    main = clean_filename_piece(title)
+    full = main + ("  " + clean_filename_piece(subtitle) if subtitle else "")
+    limit = min(MAX_FILENAME_LENGTH, max_path_chars - path_units(str(parent.resolve() / "x")[:-1])) if parent else MAX_FILENAME_LENGTH
+
+    def format_name(text, number):
+        fields["t%"] = text.rstrip(" .") + edition
+        pattern = template
+        if number > 1:
+            pos = len(pattern) - 6 if pattern.endswith(" [lt%]") else len(pattern)
+            pattern = pattern[:pos] + f" ({number})" + pattern[pos:]
+        stem = clean_filename_piece(TOKEN.sub(lambda m: fields[m[0]], pattern), collapse_whitespace=False)
+        if not stem or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) *(?:\.|$)", stem, re.I):
+            raise ValueError("模板生成的文件名为空或为 Windows 保留名")
+        return stem + extension
+
+    for number in range(1, 1000):
+        name = format_name(full, number)
+        if path_units(name) > limit:
+            name = format_name(main, number)
+            if path_units(name) > limit:
+                lo, hi = 0, len(main)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if path_units(format_name(main[:mid], number)) <= limit:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                if not lo or "t%" not in template:
+                    raise ValueError("目标路径过长，无法保留模板字段，未重命名")
+                name = format_name(main[:lo], number)
+        if current is None or parent / name == current or not (parent / name).exists():
+            return name
+    raise FileExistsError("未找到可用的文件名")
+
+
+def build_citation_filename(item, *, doi=None, publisher=None, document_type=None,
+                            year_override=None, extension=".pdf", parent=None,
+                            max_path_chars=MAX_PATH_LENGTH, template=PLAIN_TEMPLATE,
+                            current=None, code=None):
+    people = item.get("author") or item.get("editor") or []
+    ca = _people_cite_form(people)
+    if not ca:
+        raise ValueError("引用信息没有作者或编者")
+    if not item.get("author"):
+        ca += " (ed.)" if len(people) == 1 else " (eds.)"
+    year = year_override or item_year(item, doi=doi, publisher=publisher, document_type=document_type)
     title = (_strip_markup(_first_text(item.get("title"))) or "Untitled").rstrip("?")
-    field_subtitle = item_subtitle(item)
-    if split_inline_title and ":" in title:
-        main_title, inline_subtitle = _split_title(title)
-        subtitle = field_subtitle or inline_subtitle
-    elif field_subtitle:
-        main_title = title
-        subtitle = field_subtitle
-    else:
-        main_title, subtitle = title, None
-    if subtitle:
-        subtitle = subtitle.rstrip("?")
-
-    edition_suffix = _edition_suffix(item)
-
-    if author and editor:
-        stem = f"{author} {year} {main_title}".strip()
-        print("⚠️ Crossref record contains both author and editor, ambiguous")
-    elif author:
-        stem = f"{author} {year} {main_title}".strip()
-    elif editor:
-        editor_suffix = "(eds.)" if "et al." in editor or "&" in editor else "(ed.)"
-        stem = f"{editor} {editor_suffix} {year} {main_title}".strip()
-    else:
-        print("⚠️ Crossref record has neither author nor editor, keeping original filename")
-        return None
-
-    if use_full_title and subtitle:
-        stem = f"{stem}  {subtitle}{edition_suffix}".strip()
-    elif edition_suffix:
-        stem = f"{stem}{edition_suffix}".strip()
-
-    series_number = _series_number(doi, item, publisher=publisher, document_type=document_type)
-    if series_number:
-        stem = f"{series_number}. {stem}"
-    return clean_filename_piece(stem, collapse_whitespace=False)
-
-
-def _shorten_filename_to_limits(
-    filename: str,
-    *,
-    parent: Path | None,
-    max_path_chars: int,
-) -> str:
-    """Trim only the title portion when Windows path limits still fail."""
-    extension = Path(filename).suffix
-    stem = filename[:-len(extension)] if extension else filename
-    available = MAX_FILENAME_LENGTH
-    if parent is not None:
-        available = min(available, max_path_chars - len(str(parent)) - 1)
-    if len(filename) <= available:
-        return filename
-    if available <= len(extension) + 1:
-        raise ValueError(f"Even the extension cannot fit within the filename limit ({MAX_FILENAME_LENGTH})")
-    shortened_stem = stem[: available - len(extension)].rstrip(" .")
-    if not shortened_stem:
-        raise ValueError(f"Filename limit leaves no usable title ({MAX_FILENAME_LENGTH})")
-    return f"{shortened_stem}{extension}"
-
-def build_citation_filename(
-    item: dict,
-    *,
-    doi: str | None = None,
-    publisher: str | None = None,
-    document_type: str | None = None,
-    year_override: int | str | None = None,
-    extension: str = ".pdf",
-    parent: Path | None = None,
-    max_path_chars: int = MAX_PATH_LENGTH,
-) -> str:
-    if _doc_type(item) == "correction":
-        return f"Correction{extension}"
-
-    full_stem = _build_filename_stem(
-        item,
-        doi=doi,
-        publisher=publisher,
-        document_type=document_type,
-        year_override=year_override,
-        use_full_title=True,
-        split_inline_title=False,
-    )
-    if full_stem is None:
-        raise ValueError("Crossref record has neither author nor editor")
-    full_filename = f"{full_stem}{extension}"
-    if (parent is None or len(str(parent / full_filename)) <= max_path_chars) and len(full_filename) <= MAX_FILENAME_LENGTH:
-        return full_filename
-
-    main_stem = _build_filename_stem(
-        item,
-        doi=doi,
-        publisher=publisher,
-        document_type=document_type,
-        year_override=year_override,
-        use_full_title=False,
-        split_inline_title=True,
-    )
-    if main_stem is None:
-        raise ValueError("Crossref record has neither author nor editor")
-    main_filename = f"{main_stem}{extension}"
-    if parent is None or len(str(parent / main_filename)) <= max_path_chars:
-        return _shorten_filename_to_limits(
-            main_filename,
-            parent=parent,
-            max_path_chars=max_path_chars,
-        )
-    return _shorten_filename_to_limits(
-        main_filename,
-        parent=parent,
-        max_path_chars=max_path_chars,
-    )
-
-
-def unique_path(path: Path) -> Path:
-    if not path.exists():
-        return path
-    for number in range(2, 1000):
-        candidate = path.with_name(f"{path.stem} ({number}){path.suffix}")
-        if not candidate.exists():
-            return candidate
-    raise FileExistsError(f"Could not find an unused filename for {path}")
+    subtitle = item_subtitle(item)
+    if not subtitle:
+        title, subtitle = _split_title(title)
+    series = _series_number(doi, item, publisher=publisher, document_type=document_type)
+    if series and template in (PLAIN_TEMPLATE, DEFAULT_TEMPLATE):
+        template = f"{series}. {template}"
+    return render_filename(template, parent=parent, ca=ca, fa=_person_family(people[0]),
+                           year=year, title=title, subtitle=(subtitle or "").rstrip("?"),
+                           edition=_edition_suffix(item), code=code, extension=extension,
+                           current=current, max_path_chars=max_path_chars)

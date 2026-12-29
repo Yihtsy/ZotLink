@@ -12,9 +12,14 @@
 	const COPY_OBSIDIAN_LINK_SHORTCUT_KEY_ID = "zotlink-copy-obsidian-link-shortcut-key";
 	const PLUGIN_NAME = "ZotLink";
 	const DEFAULT_ATTACHMENT_MOVE_ROOT = "D:\\OneDrive\\Zotero";
-	const MAX_CITATION_PATH_LENGTH = 280;
+	const DEFAULT_RENAME_TEMPLATE = "ca% y% t% [lt%]";
+	const WINDOWS_LOCATE_COLLECTION_MENUS = [
+		["HKCU:\\Software\\Classes\\Directory\\shell\\ZotLinkLocateCollection", "%1"],
+		["HKCU:\\Software\\Classes\\Directory\\Background\\shell\\ZotLinkLocateCollection", "%V"]
+	];
+	const WINDOWS_LOCATE_PDF = "HKCU:\\Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\ZotLinkLocateItem";
 	const WINDOWS_PDF_FILES = ["runner.py", "zotlink_pdf/__init__.py", "zotlink_pdf/kinds.py", "zotlink_pdf/citation.py",
-		"zotlink_pdf/crossref.py", "zotlink_pdf/doi.py", "zotlink_pdf/publishers.py", "zotlink_pdf/page_labels.py", "zotlink_pdf/pdf.py"];
+		"zotlink_pdf/crossref.py", "zotlink_pdf/doi.py", "zotlink_pdf/publishers.py", "zotlink_pdf/page_labels.py", "zotlink_pdf/pdf.py", "zotlink_pdf/cnki.py"];
 	const FTL_FILE = "zotlink.ftl";
 
 	Zotero.ZotLink = {
@@ -24,6 +29,10 @@
 		_patchedWindows: new Map(),
 		_collectionMenuFallbackHandlers: new Map(),
 		_fileIDMapCache: null,
+		_attachmentIndex: null,
+		_attachmentIndexBaselines: new WeakMap(),
+		_attachmentIndexWrite: Promise.resolve(),
+		_attachmentIndexPersisted: null,
 		_attachmentFileIDObserver: null,
 		_attachmentFileIDNotifierID: null,
 		_pendingAttachmentFileIDItemIDs: new Set(),
@@ -33,12 +42,12 @@
 		_pendingRemovedCollectionIDs: new Map(),
 		_pendingCollectionPathChanges: new Map(),
 		_pendingAutomaticPDFOperationItemIDs: new Set(),
-		_citationMetadataByItemID: new Map(),
 		_automaticCitationRenameHandledAttachmentIDs: new Set(),
 		_attachmentFileIDTimer: null,
 		_attachmentFileIDTimerDueAt: 0,
 		_attachmentFileIDRetryCounts: new Map(),
 		_collectionPathSnapshot: new Map(),
+		_collectionStructureChangeQueue: Promise.resolve(),
 		_lastCollectionPathChangeSignature: "",
 		_lastCollectionPathChangeAt: 0,
 		_pendingMoveRetryTimer: null,
@@ -53,7 +62,17 @@
 		_rootURI: null,
 		_windowsFolderTimer: null,
 		_windowsFolderBusy: false,
+		_windowsQueue: new Map(),
+		_windowsPolling: false,
 		_windowsFolderConfigUpdate: Promise.resolve(),
+		_windowsWatchSession: null,
+		_windowsWatchTimer: null,
+		_windowsWatchBusy: false,
+		_windowsReconcileRoot: "",
+		_windowsReconcileBusy: false,
+		_windowsReconcileTask: null,
+		_windowsFolderIndexDirty: true,
+		_diskCollectionChanges: new Map(),
 		_started: false,
 
 		async startup(data) {
@@ -63,6 +82,17 @@
 			this._started = true;
 			this._pluginID = data.id || PLUGIN_ID;
 			this._rootURI = data.rootURI;
+			this._startupTime = Date.now();
+			let stage = "读取附件机内码索引";
+			try {
+				await this.loadAttachmentFileIndex();
+				stage = "核对附件机内码索引";
+				this._startupBindings = await this.reconcileAttachmentBindings(true);
+			} catch (error) {
+				Zotero.logError(error);
+				this.queueStartupNotice("启动检查失败：" + stage + "时发生错误。" + String(error.message || error).slice(0, 120));
+				throw error;
+			}
 			this.runStartupStep("registerPreferencePane", () => this.registerPreferencePane());
 			for (let win of Zotero.getMainWindows()) {
 				this.runStartupStep("insertLocalization", () => this.insertLocalization(win));
@@ -75,7 +105,14 @@
 			this.runStartupStep("registerCollectionMembershipHook", () => this.registerCollectionMembershipHook());
 			this.runStartupStep("schedulePendingAttachmentMoveRetry", () => this.schedulePendingAttachmentMoveRetry(3000));
 			Zotero.debug("ZotLink started");
+			if (!Zotero.isWin) this.reportStartupCheck("已跳过 Windows 路径检查。", false);
 			if (Zotero.isWin) {
+				this._windowsWatchTimer = setInterval(() => {
+					this.pollWindowsWatch().catch(error => {
+						Zotero.logError(error);
+						this.reportStartupCheck("Windows 监听初始化失败，请查看 Zotero 错误日志。", false);
+					});
+				}, 1000);
 				try {
 					await this.installWindowsFolderMenu();
 					this._windowsFolderTimer = setInterval(() => {
@@ -93,13 +130,22 @@
 		},
 
 		async shutdown() {
+			this._started = false;
+			if (this._startupNoticeTimer) clearTimeout(this._startupNoticeTimer);
+			this._startupNoticeTimer = null;
+			if (this._windowsWatchTimer) clearInterval(this._windowsWatchTimer);
+			this._windowsWatchTimer = null;
+			this._windowsReconcileRoot = "";
+			let watchSession = this._windowsWatchSession;
+			this._windowsWatchSession = null;
+			if (watchSession) await IOUtils.remove(watchSession.lease, { ignoreAbsent: true }).catch(error => Zotero.logError(error));
 			if (this._windowsFolderTimer) {
 				clearInterval(this._windowsFolderTimer);
 				this._windowsFolderTimer = null;
+				this._windowsQueue.clear();
 			}
 			this.clearPendingAttachmentMoveRetryTimer();
 			this.clearEmptyDirectoryCleanupTimers();
-			this._citationMetadataByItemID.clear();
 			this._automaticCitationRenameHandledAttachmentIDs.clear();
 			this.unregisterAttachmentFileIDObserver();
 			this.unregisterCollectionMembershipHook();
@@ -108,7 +154,9 @@
 				this.unregisterCollectionMenu(win);
 				this.unregisterAttachmentOpenHooks(win);
 				this.unregisterCollectionDragHooks(win);
-				this.unregisterCollectionRenameHooks(win);
+				for (let [key, hook] of this._collectionRenameHooks) {
+				if (hook.window === win) this.unregisterCollectionRenameHooks(key);
+			}
 				this.unregisterWindowShortcuts(win);
 			}
 			this._started = false;
@@ -129,7 +177,9 @@
 			this.unregisterCollectionMenu(win);
 			this.unregisterAttachmentOpenHooks(win);
 			this.unregisterCollectionDragHooks(win);
-			this.unregisterCollectionRenameHooks(win);
+			for (let [key, hook] of this._collectionRenameHooks) {
+				if (hook.window === win) this.unregisterCollectionRenameHooks(key);
+			}
 			this.unregisterWindowMenus(win);
 			this.unregisterWindowShortcuts(win);
 		},
@@ -155,7 +205,7 @@
 				originals.viewAttachment = pane.viewAttachment;
 				let plugin = this;
 				pane.viewAttachment = async function (itemIDs, event, noLocateOnMissing, extraData) {
-					await plugin.autoRepairAttachmentsBeforeOpen(itemIDs);
+					await plugin.autoRepairAttachmentsBeforeOpen(itemIDs, this);
 					return originals.viewAttachment.call(this, itemIDs, event, noLocateOnMissing, extraData);
 				};
 			}
@@ -189,9 +239,16 @@
 			this._patchedWindows.delete(win);
 		},
 
-		registerCollectionRenameHooks(win) {
-			let view = win?.ZoteroPane?.collectionsView;
-			if (!view || this._collectionRenameHooks.has(win) || typeof view.commitEditingName !== "function") {
+		registerCollectionRenameHooks(win, libraryView = null) {
+			if (!libraryView && win?.ZoteroPane?.libraryViews) {
+				for (let tab of win.ZoteroPane.libraryViews) {
+					if (tab?.collectionsView) this.registerCollectionRenameHooks(win, tab);
+				}
+				return;
+			}
+			let key = libraryView || win;
+			let view = libraryView ? libraryView.collectionsView : win?.ZoteroPane?.collectionsView;
+			if (!view || this._collectionRenameHooks.has(key) || typeof view.commitEditingName !== "function") {
 				return;
 			}
 
@@ -208,7 +265,7 @@
 				return result;
 			};
 			view.commitEditingName = wrapper;
-			this._collectionRenameHooks.set(win, { view, original, wrapper });
+			this._collectionRenameHooks.set(key, { window: win, view, original, wrapper });
 		},
 
 		unregisterCollectionRenameHooks(win) {
@@ -541,20 +598,44 @@
 			return { added, removed, addedIDs, removedIDs };
 		},
 
-		async autoRepairAttachmentsBeforeOpen(itemIDs) {
+		async autoRepairAttachmentsBeforeOpen(itemIDs, pane = null) {
 			let ids = Array.isArray(itemIDs) ? itemIDs : [itemIDs];
+			let destinationCollectionID = null;
 			for (let itemID of ids) {
+				let missing = false;
+				let progress;
 				try {
 					let item = await Zotero.Items.getAsync(itemID);
-					if (item?.isAttachment?.()) {
-						await this.repairAttachmentLinkByFileID(item, {
+					if (item?.isFileAttachment?.() && item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE) {
+						let path = item.getFilePath();
+						missing = !path || !(await IOUtils.exists(path));
+						if (missing) progress = this.showStatus("正在按机内码查找移动后的附件…", 12000);
+						if (missing && this._windowsReconcileTask) await this._windowsReconcileTask;
+						let result = await this.repairAttachmentLinkByFileID(item, {
 							silent: true,
-							notifyOutsideRoot: true
+							notifyOutsideRoot: true,
+							refreshFileIDMap: missing
 						});
+						destinationCollectionID ||= result.movedToCollectionID;
+						if (missing && !result.ok && !result.current && !result.outsideRoot) {
+							this.showStatus(`附件链接未修复：${result.reason}`, 9000);
+						}
 					}
 				}
 				catch (e) {
 					Zotero.logError(e);
+					if (missing) this.showStatus(`附件链接修复失败：${e.message || e}`, 9000);
+				}
+				finally {
+					progress?.close?.();
+				}
+			}
+			if (destinationCollectionID && pane?.collectionsView) {
+				try {
+					await pane.collectionsView.selectByID(`C${destinationCollectionID}`);
+				}
+				catch (error) {
+					Zotero.logError(error);
 				}
 			}
 		},
@@ -574,8 +655,15 @@
 				.catch(e => Zotero.logError(e));
 			this._attachmentFileIDObserver = {
 				notify: (event, type, ids, extraData) => {
+					if (type === "item" && (["trash", "delete", "restore"].includes(event)
+						|| (event === "modify" && [].concat(ids).some(id =>
+							this._pausedItemIDs?.has(Number(id)) || Object.hasOwn(extraData?.[id]?.changed || {}, "deleted"))))) {
+						this._bindingCheck = (this._bindingCheck || Promise.resolve())
+							.then(() => this.reconcileAttachmentBindings())
+							.catch(error => Zotero.logError(error));
+					}
 					if (type === "collection") {
-						this.handleCollectionStructureChange(event, ids, extraData).catch(e => Zotero.logError(e));
+						this.queueCollectionStructureChange(event, ids, extraData);
 					}
 					let itemIDs = this.getNotifierItemIDs(event, type, ids, extraData);
 					let collectionChange = this.isCollectionMembershipChangeNotification(event, type, ids, extraData);
@@ -591,6 +679,13 @@
 				["item", "collection", "collection-item"],
 				this._pluginID + "-attachment-file-id"
 			);
+		},
+
+		queueCollectionStructureChange(event, ids, extraData) {
+			this._collectionStructureChangeQueue = this._collectionStructureChangeQueue
+				.then(() => this.handleCollectionStructureChange(event, ids, extraData))
+				.catch(error => Zotero.logError(error));
+			return this._collectionStructureChangeQueue;
 		},
 
 		isCollectionMembershipChangeNotification(event, type, ids, extraData) {
@@ -774,14 +869,27 @@
 			return names.filter(Boolean);
 		},
 
-		async handleCollectionStructureChange(event) {
-			if (!["add", "modify", "move", "delete"].includes(event)) {
+		async handleCollectionStructureChange(event, collectionIDs = []) {
+			if (!["add", "modify", "move", "delete", "trash"].includes(event)) {
 				return;
 			}
 
 			let previous = this._collectionPathSnapshot || new Map();
+			this._windowsFolderIndexDirty = true;
 			let current = await this.buildCollectionPathSnapshotAsync();
 			this._collectionPathSnapshot = current;
+			if (event === "add") {
+				await this.createFoldersForNewCollections(collectionIDs, current);
+				return;
+			}
+			if (["delete", "trash"].includes(event)) {
+				await this.removeEmptyFoldersForDeletedCollections(collectionIDs, previous, current);
+				return;
+			}
+			// Zotero can report moving a collection to Trash as a modify event.
+			if (event === "modify") {
+				await this.removeEmptyFoldersForDeletedCollections(collectionIDs, previous, current);
+			}
 			if (!["modify", "move"].includes(event) || !previous.size) {
 				return;
 			}
@@ -793,6 +901,75 @@
 			await this.processCollectionPathChanges(changes, "notifier", {
 				pathSummary: this.formatCollectionPathChangesForUser(changes)
 			});
+		},
+
+		async removeEmptyFoldersForDeletedCollections(collectionIDs, previous, current) {
+			let root = this.getAttachmentMoveRoot();
+			if (!root || !previous?.size) return;
+			let ids = new Set((Array.isArray(collectionIDs) ? collectionIDs : [collectionIDs]).map(Number).filter(Boolean));
+			let deleted = [];
+			for (let [id, record] of previous) {
+				if (current.has(id)) continue;
+				let ancestor = Number(id), seen = new Set();
+				while (ancestor && !seen.has(ancestor)) {
+					if (ids.has(ancestor)) { deleted.push(record); break; }
+					seen.add(ancestor);
+					ancestor = Number(previous.get(ancestor)?.parentID) || 0;
+				}
+			}
+			deleted.sort((a, b) => (b.path?.length || 0) - (a.path?.length || 0));
+			let activePaths = Array.from(current.values(), record => record.path || []).filter(path => path.length);
+			let handled = new Set();
+			for (let record of deleted) {
+				if (!record?.path?.length) continue;
+				let folder = PathUtils.join(root, ...record.path);
+				let key = this.normalizePathForCompare(folder);
+				if (handled.has(key)) continue;
+				handled.add(key);
+				if (!this.isPathInsideRoot(folder, root) || this.pathsEqual(folder, root)) continue;
+				if (activePaths.some(path => {
+					let active = PathUtils.join(root, ...path);
+					return this.pathsEqual(active, folder) || this.isPathInsideRoot(active, folder);
+				})) continue;
+				try {
+					if (!(await IOUtils.exists(folder))) continue;
+					if ((await IOUtils.stat(folder)).type !== "directory") continue;
+					if ((await IOUtils.getChildren(folder)).length) {
+						this.showSoftReport(`分类已删除；对应文件夹不为空，已保留：${folder}`, 8000);
+						continue;
+					}
+					let locator = await this.getWindowsFileIDQuiet(folder);
+					let result = await this.removeDirectoryIfEmpty(folder, locator?.fileID || "");
+					if (!result.removed) {
+						let reason = result.childCount > 0 || /目录非空/.test(result.reason || "")
+							? "对应文件夹不为空，已保留"
+							: `无法删除对应文件夹：${result.reason || "未知原因"}`;
+						this.showSoftReport(`分类已删除；${reason}：${folder}`, 8000);
+					}
+				} catch (error) {
+					Zotero.logError(error);
+					this.showSoftReport(`分类已删除；无法删除对应文件夹：${folder}；${error.message || error}`, 8000);
+				}
+			}
+		},
+
+		async createFoldersForNewCollections(collectionIDs, snapshot) {
+			let root = this.getAttachmentMoveRoot();
+			if (!root) return;
+			let ids = new Set((Array.isArray(collectionIDs) ? collectionIDs : [collectionIDs]).map(Number));
+			for (let id of ids) {
+				let record = snapshot.get(id);
+				if (!record?.path?.length) continue;
+				try {
+					let folder = PathUtils.join(root, ...record.path);
+					if (!this.isPathInsideRoot(folder, root)) throw new Error("目标目录位于附件顶层路径之外");
+					await IOUtils.makeDirectory(folder, { createAncestors: true, ignoreExisting: true });
+				}
+				catch (error) {
+					Zotero.logError(error);
+					this.showSoftReport(`新分类文件夹创建失败：${record.name || record.path.at(-1)}；${error.message || error}`, 7000);
+				}
+			}
 		},
 
 		getCollectionPathChanges(previous, current) {
@@ -824,6 +1001,8 @@
 		},
 
 		async processCollectionPathChanges(changes, source = "", options = {}) {
+			changes = (changes || []).filter(change =>
+				this._diskCollectionChanges.get(change.collectionID) !== JSON.stringify([change.oldPath, change.newPath]));
 			if (!Array.isArray(changes) || !changes.length) {
 				return;
 			}
@@ -1620,6 +1799,7 @@
 			let retryAutomaticOperationItemIDs = [];
 			let collectionPathSnapshot = await this.buildCollectionPathSnapshotAsync();
 			for (let attachment of attachments) {
+				if (this.isBindingPaused(attachment)) continue;
 				try {
 					let moveResult = await this.autoMoveStoredAttachmentToCollectionPath(attachment);
 					if (moveResult.ok) {
@@ -1722,7 +1902,7 @@
 			}
 
 			if (changed) {
-				this.setAttachmentFileIndex(index);
+				await this.setAttachmentFileIndex(index);
 			}
 			if (createdShortcutCount > 0) {
 				let subject = shortcutItemTitles.size === 1
@@ -2003,17 +2183,41 @@
 
 				if (action === "repairAllLibraryLinks") {
 					let originalLabel = button?.getAttribute?.("label") || "检查并修复全库附件链接";
+					if (this._manualLinkCheck) return;
+					let status = doc.getElementById("zotlink-link-check-status");
+					let start = Date.now(), stage = "正在检查附件目录";
+					let render = () => {
+						if (status && status.isConnected !== false)
+							status.textContent = stage + " · " + Math.floor((Date.now() - start) / 1000) + " 秒";
+					};
+					this._manualLinkCheck = true;
 					if (button) {
 						button.disabled = true;
-						button.setAttribute("label", "准备检查...");
+						button.setAttribute("label", "检查中…");
 					}
-					this.runPreferenceBackgroundAction(button, originalLabel, async () => {
-						await this.repairAllLibraryAttachmentLinksByFileID({
+					render();
+					let timer = setInterval(render, 1000);
+					try {
+						let result = await this.repairAllLibraryAttachmentLinksByFileID({
+							onStage: text => { stage = text; render(); },
 							onProgress: ({ processed, total }) => {
-								button?.setAttribute?.("label", `链接 ${processed}/${total}`);
+								stage = `核对附件链接 ${processed}/${total}`;
+								render();
 							}
 						});
-					}, "ZotLink 全库附件链接检查失败");
+						stage = result.message || "附件顶层路径不存在，请检查设置";
+					} catch (e) {
+						Zotero.logError(e);
+						stage = "检查失败：" + (e.message || e);
+					} finally {
+						clearInterval(timer);
+						this._manualLinkCheck = false;
+						render();
+						if (button?.isConnected !== false && button) {
+							button.disabled = false;
+							button.setAttribute("label", originalLabel);
+						}
+					}
 					return;
 				}
 
@@ -2354,6 +2558,9 @@
 
 		getPDFOperationPreferenceDefinitions() {
 			return [
+				["zotlink-operation-notices", "showOperationNotices", true],
+				["zotlink-sync-pdf-deletes", "syncWindowsPDFDeletes", false],
+				["zotlink-sync-folder-deletes", "syncWindowsFolderDeletes", false],
 				["zotlink-auto-write-doi-metadata", "autoWritePDFDOIMetadata", true],
 				["zotlink-auto-rename-new-attachments", "autoRenameNewAttachments", false],
 				["zotlink-auto-align-page-labels", "autoAlignPDFPageLabels", true],
@@ -2377,6 +2584,27 @@
 		},
 
 		attachPreferenceAutoSaveHandlers(doc) {
+			let template = doc.getElementById("zotlink-rename-template");
+			if (template && !template.dataset.zotlinkBound) {
+				template.dataset.zotlinkBound = "true";
+				template.value = this.getPref("renameTemplate", DEFAULT_RENAME_TEMPLATE);
+				let status = doc.getElementById("zotlink-template-status");
+				template.addEventListener("input", () => {
+					let value = template.value.normalize("NFKC").trim() || DEFAULT_RENAME_TEMPLATE;
+					let literal = value.replace(/ca%|fa%|lt%|y%|t%/g, "");
+					if (value === literal || /[%<>:"/\\|?*\x00-\x1f]/.test(literal) || /\.pdf$/i.test(value)) {
+						status.textContent = "模板未保存，请检查占位符、文件名禁用字符和扩展名。";
+						return;
+					}
+					this.setPref("renameTemplate", value);
+					status.textContent = "正在保存…";
+					this.writeRenameTemplate().then(() => {
+						if ((template.value.normalize("NFKC").trim() || DEFAULT_RENAME_TEMPLATE) === value)
+							status.textContent = "已保存 · " + value.replace(/ca%|fa%|lt%|y%|t%/g,
+								key => ({"ca%":"Li & Smith","fa%":"Li","y%":"2025","t%":"Language Learning","lt%":"J"})[key]) + ".pdf";
+					}).catch(e => { Zotero.logError(e); status.textContent = "无法同步命名模板，请检查 Windows 右键助手。"; });
+				});
+			}
 			let rootInput = doc.getElementById("zotlink-move-root");
 			let shortcutInput = doc.getElementById("zotlink-move-shortcut");
 			let copyLinkShortcutInput = doc.getElementById("zotlink-copy-link-shortcut");
@@ -2406,6 +2634,16 @@
 				let checkbox = doc.getElementById(elementID);
 				if (checkbox && !checkbox.dataset.zotlinkAutoSaveAttached) {
 					checkbox.dataset.zotlinkAutoSaveAttached = "true";
+					if (elementID === "zotlink-operation-notices") {
+						checkbox.addEventListener("change", () => {
+							this.setPref("showOperationNotices", checkbox.checked);
+							if (Zotero.isWin) this.writeRenameTemplate().catch(e => {
+								Zotero.logError(e);
+								doc.getElementById("zotlink-operation-notices-text").textContent += "（Windows 右键同步失败，请重启 Zotero）";
+							});
+						});
+						continue;
+					}
 					checkbox.addEventListener("command", () => this.saveAttachmentPreferenceInputs(doc));
 					checkbox.addEventListener("change", () => this.saveAttachmentPreferenceInputs(doc));
 				}
@@ -2548,6 +2786,11 @@
 			writePDFDOIMetadataItem.setAttribute("label", "写入 PDF DOI 元数据");
 			writePDFDOIMetadataItem.addEventListener("command", () => this.writeSelectedPDFDOIMetadata());
 			popup.appendChild(writePDFDOIMetadataItem);
+
+			let renameItem = doc.createXULElement("menuitem");
+			renameItem.setAttribute("label", "按模板重命名主 PDF");
+			renameItem.addEventListener("command", () => this.renameSelectedPrimaryPDFsByRule());
+			popup.appendChild(renameItem);
 
 			let alignPDFPageLabelsItem = doc.createXULElement("menuitem");
 			alignPDFPageLabelsItem.setAttribute("label", "对齐 PDF 页码");
@@ -2729,6 +2972,13 @@
 			this.attachCollectionImportMenuAction(importPDFsRecursiveItem, { recursive: true });
 			popup.appendChild(importPDFsRecursiveItem);
 
+			if (Zotero.isWin) {
+				let indexFolderItem = doc.createXULElement("menuitem");
+				indexFolderItem.setAttribute("label", "记录选中文件夹机内码");
+				this.attachCollectionImportMenuAction(indexFolderItem, { recordFolderID: true });
+				popup.appendChild(indexFolderItem);
+			}
+
 			menu.appendChild(root);
 			this._menuElements.push(root);
 			return true;
@@ -2748,7 +2998,9 @@
 					return;
 				}
 				menuItem._zotlinkLastTriggerAt = now;
-				let action = options?.structureOnly
+				let action = options?.recordFolderID
+					? this.recordSelectedCollectionFolderFileID(menuItem.ownerDocument?.defaultView?.ZoteroPane)
+					: options?.structureOnly
 					? this.rebuildSelectedCollectionFolderStructure()
 					: this.importPDFsFromSelectedCollectionFolder(options);
 				action.catch(e => Zotero.logError(e));
@@ -3470,7 +3722,7 @@
 					}
 				}
 
-				this.setAttachmentFileIndex(index);
+				await this.setAttachmentFileIndex(index);
 				let skippedReasonText = this.formatReasons(skippedReasons);
 				this.updateProgressWindow(progressWindow, "PDF 导入完成", `已导入 ${imported}，已归入 ${linkedExisting}，已存在 ${unchangedExisting}，跳过 ${skipped}`, 1200);
 				if (isbnDiagnostics.length) {
@@ -3712,7 +3964,7 @@
 				}
 			}
 
-			this.setAttachmentFileIndex(index);
+			await this.setAttachmentFileIndex(index);
 			let reasonText = this.formatReasons(reasons);
 			this.updateProgressWindow(progressWindow, "链接库重建完成", `已导入 ${imported}，跳过 ${skipped}`, 5000);
 			this.showSoftReport(`顶层文件夹链接库重建完成：已确认磁盘文件夹 ${structure.directoryCount} 个，按现有 collection 补齐文件夹 ${structure.folderCreatedCount} 个；共检查 ${pdfEntries.length} 个 PDF，已导入 ${imported} 个${skipped ? `，跳过 ${skipped} 个${reasonText ? "：" + reasonText : ""}` : ""}。`, 8000);
@@ -4537,14 +4789,14 @@
 				return false;
 			}
 			await this.updateAttachmentLinkedPath(attachment, pdfPath);
-			this.recordAttachmentFileID(attachment, pdfPath, fileID, {
+			await this.recordAttachmentFileID(attachment, pdfPath, fileID, {
 				index,
 				save: false
 			});
 			return true;
 		},
 
-		async getLibraryIdentifierItemMap(type) {
+		async getLibraryIdentifierItemMap(type, collectAll = false) {
 			let values = new Map();
 			let fieldName = this.getIdentifierFieldName(type);
 			if (!fieldName) {
@@ -4559,7 +4811,11 @@
 					let value = row.fieldValue || row.value || row[1] || "";
 					let itemID = Number(row.itemID || row[0]);
 					for (let normalized of this.normalizeIdentifierValues({ type, value })) {
-						if (normalized && itemID && !values.has(normalized)) {
+						if (normalized && itemID && collectAll) {
+							if (!values.has(normalized)) values.set(normalized, new Set());
+							values.get(normalized).add(itemID);
+						}
+						else if (normalized && itemID && !values.has(normalized)) {
 							values.set(normalized, itemID);
 						}
 					}
@@ -4749,22 +5005,22 @@
 		},
 
 		normalizeDOI(doi) {
-			let value = String(doi || "")
-				.trim()
-				.replace(/^https?:\/\/(dx\.)?doi\.org\//i, "")
-				.replace(/^doi:\s*/i, "")
-				.replace(/\)\/s\/[a-z0-9_-]+.*$/i, "")
+			let text = String(doi || "").trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, "").replace(/^doi:\s*/i, "");
+			let value = (text.match(/10\.\d{4,9}\/[-._;()/:a-z0-9]+/i)?.[0] || text)
+				.replace(/\)\/s\/[a-z0-9_-]+.*$/i, ")")
 				.replace(/\/s\/uri.*$/i, "")
-				.replace(/[)\].,;:，。；：]+$/g, "")
-				.toLowerCase();
-			let match = value.match(/10\.\d{4,9}\/[-._;()/:a-z0-9]+/i);
-			if (match) {
-				value = match[0]
-					.replace(/\)\/s\/[a-z0-9_-]+.*$/i, "")
-					.replace(/\/s\/uri.*$/i, "")
-					.replace(/[)\].,;:，。；：]+$/g, "");
+				.replace(/[\].,;:，。；：]+$/, "");
+			// Only discard closing delimiters that have no opener inside the DOI.
+			let depth = 0, lastPaired = -1;
+			for (let i = 0; i < value.length; i++) {
+				if (value[i] === "(") depth++;
+				if (value[i] === ")" && depth > 0) {
+					depth--;
+					lastPaired = i;
+				}
 			}
-			return value.toLowerCase();
+			return (value.slice(0, lastPaired + 1) + value.slice(lastPaired + 1)
+				.replace(/[)\].,;:，。；：]+$/, "")).toLowerCase();
 		},
 
 		normalizeISBN(isbn) {
@@ -4956,9 +5212,6 @@
 				item.setCollections(collectionID ? [collectionID] : []);
 			}
 			let itemID = await item.saveTx();
-			if (metadata) {
-				this._citationMetadataByItemID.set(Number(itemID), metadata);
-			}
 			if (collectionID && typeof item.setCollections !== "function") {
 				await Zotero.DB.queryAsync(
 					"INSERT OR IGNORE INTO collectionItems (collectionID, itemID) VALUES (?, ?)",
@@ -5004,6 +5257,7 @@
 		},
 
 		async renameAttachmentByCitation(attachment, options = {}) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			if (!attachment?.isFileAttachment?.()) {
 				return { ok: false, changed: false, reason: "不是文件附件" };
 			}
@@ -5022,18 +5276,11 @@
 				return { ok: false, changed: false, reason: "没有父条目" };
 			}
 
-			let doi = this.normalizeDOI(parent.getField?.("DOI"));
-			if (!doi) {
-				return { ok: false, changed: false, reason: "父条目没有 DOI" };
-			}
-			let metadata = options.metadata
-				|| this._citationMetadataByItemID.get(Number(parent.id))
-				|| await this.lookupMetadataByDOI(doi);
-			if (!metadata) {
-				return { ok: false, changed: false, reason: "无法通过 DOI 获取引用信息" };
-			}
-
-			let filenameResult = this.buildCitationFilename(parent, metadata, sourcePath);
+			if (attachment.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_FILE)
+				return { ok: false, changed: false, reason: "仅支持链接附件" };
+			let doiResult = options.doiResult || await this.writeAttachmentPDFDOIMetadata(attachment, { silent: true });
+			if (!doiResult.ok && doiResult.reason !== "PDF 元数据及父条目均无有效 DOI") return doiResult;
+			let filenameResult = await this.buildCitationFilename(sourcePath, doiResult.effectiveDOI);
 			if (!filenameResult.filename) {
 				return { ok: false, changed: false, reason: filenameResult.reason || "无法生成文件名" };
 			}
@@ -5045,7 +5292,7 @@
 				return { ok: false, changed: false, reason: "目标文件名已存在" };
 			}
 
-			await IOUtils.move(sourcePath, destinationPath);
+			await IOUtils.move(sourcePath, destinationPath, { noOverwrite: true });
 			try {
 				await this.updateAttachmentLinkedPath(attachment, destinationPath);
 				if (!options.silent) {
@@ -5056,7 +5303,7 @@
 			catch (e) {
 				Zotero.logError(e);
 				try {
-					await IOUtils.move(destinationPath, sourcePath);
+					await IOUtils.move(destinationPath, sourcePath, { noOverwrite: true });
 				}
 				catch (rollbackError) {
 					Zotero.logError(rollbackError);
@@ -5066,88 +5313,32 @@
 			}
 		},
 
-		buildCitationFilename(item, metadata, sourcePath) {
-			let creators = Array.isArray(metadata?.creators) ? metadata.creators : [];
-			if (!creators.length) {
-				try {
-					creators = item.getCreators?.() || [];
-				}
-				catch (e) {
-					Zotero.logError(e);
-				}
-			}
-			let authors = creators.filter(creator => !creator.creatorType || creator.creatorType === "author");
-			let editors = creators.filter(creator => creator.creatorType === "editor");
-			let people = authors.length ? authors : editors;
-			let authorLabel = this.getCitationPeopleLabel(people);
-			if (!authorLabel) {
-				return { filename: "", reason: "引用信息没有作者或编者" };
-			}
-			if (!authors.length && editors.length) {
-				authorLabel += editors.length === 1 ? " (ed.)" : " (eds.)";
-			}
-
-			let yearText = [metadata?.date, metadata?.year, item.getField?.("date")]
-				.map(value => String(value || ""))
-				.find(value => /\b(1[5-9]\d{2}|20\d{2}|21\d{2})\b/.test(value)) || "";
-			let year = (yearText.match(/\b(1[5-9]\d{2}|20\d{2}|21\d{2})\b/) || [])[1] || "n.d.";
-			let title = this.stripCitationMarkup(this.firstCitationText(metadata?.title) || item.getField?.("title") || "Untitled").replace(/\?+$/g, "");
-			let subtitle = this.stripCitationMarkup(this.firstCitationText(metadata?.subtitle) || "").replace(/\?+$/g, "");
-			let mainTitle = title;
-			if (!subtitle && title.includes(":")) {
-				let parts = title.split(":");
-				mainTitle = parts.shift()?.trim() || title;
-				subtitle = parts.join(":").trim();
-			}
-			mainTitle = this.cleanCitationFilenamePiece(mainTitle) || "Untitled";
-			subtitle = this.cleanCitationFilenamePiece(subtitle);
-
-			let extension = Zotero.File.getExtension(sourcePath) || "pdf";
-			let parentPath = this.getParentPath(sourcePath);
-			let mainStem = `${authorLabel} ${year} ${mainTitle}`.trim();
-			let fullStem = subtitle ? `${mainStem}  ${subtitle}` : mainStem;
-			let fullFilename = `${fullStem}.${extension}`;
-			if (PathUtils.join(parentPath, fullFilename).length <= MAX_CITATION_PATH_LENGTH) {
-				return { filename: fullFilename, omittedSubtitle: false };
-			}
-			let mainFilename = `${mainStem}.${extension}`;
-			if (PathUtils.join(parentPath, mainFilename).length <= MAX_CITATION_PATH_LENGTH) {
-				return { filename: mainFilename, omittedSubtitle: Boolean(subtitle) };
-			}
-			return { filename: "", reason: `仅保留主标题后路径仍超过 ${MAX_CITATION_PATH_LENGTH} 字符` };
+		writeRenameTemplate() {
+			let file = PathUtils.join(this.getWindowsFolderMenuDirectory(), "pdf", "rename.json");
+			let template = this.getPref("renameTemplate", DEFAULT_RENAME_TEMPLATE);
+			this._renameConfigWrite = (this._renameConfigWrite || Promise.resolve()).catch(() => {}).then(() =>
+				IOUtils.write(file, new TextEncoder().encode(JSON.stringify({ template, showOperationNotices: this.operationNoticesEnabled() })), { tmpPath: file + ".tmp" }));
+			return this._renameConfigWrite;
 		},
 
-		getCitationPeopleLabel(people) {
-			let names = (people || [])
-				.map(person => this.cleanCitationFilenamePiece(person?.lastName || person?.family || person?.name || ""))
-				.filter(Boolean);
-			if (!names.length) {
-				return "";
+		async buildCitationFilename(sourcePath, doi) {
+			let output = this.getTempTextPath("zotlink-rename");
+			try {
+				await this._renameConfigWrite;
+				let helper = PathUtils.join(this.getWindowsFolderMenuDirectory(), "pdf", "runner.py");
+				let result = await this.execDiagnosticCommand("C:\\Windows\\pyw.exe",
+					["-3", helper, "--plan-rename", sourcePath, doi || "-", output], output);
+				if (!result.ok || !result.text) return { reason: "无法执行 ZotLink 命名助手" };
+				let plan = JSON.parse(result.text);
+				if (!plan.filename) return { reason: plan.reason || plan.message };
+				if (/[<>:"/\\|?*\x00-\x1f]/.test(plan.filename) || !/\.pdf$/i.test(plan.filename)
+					|| plan.filename.length > 255 || PathUtils.join(this.getParentPath(sourcePath), plan.filename).length > 259)
+					return { reason: "目标文件名或路径无效" };
+				return plan;
 			}
-			if (names.length === 1) {
-				return names[0];
+			finally {
+				await IOUtils.remove(output, { ignoreAbsent: true });
 			}
-			if (names.length === 2) {
-				return `${names[0]} & ${names[1]}`;
-			}
-			return `${names[0]} et al.`;
-		},
-
-		firstCitationText(value) {
-			return Array.isArray(value) ? String(value[0] || "") : String(value || "");
-		},
-
-		stripCitationMarkup(value) {
-			return String(value || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").replace(/\s+®/g, "®").trim();
-		},
-
-		cleanCitationFilenamePiece(value) {
-			return String(value || "")
-				.normalize("NFKC")
-				.replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
-				.replace(/\s+/g, " ")
-				.replace(/[. ]+$/g, "")
-				.trim();
 		},
 
 		sanitizeFilename(name) {
@@ -5159,6 +5350,7 @@
 		},
 
 		async runAutomaticPDFOperations(attachment, options = {}) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			if (!attachment?.isFileAttachment?.()) {
 				return;
 			}
@@ -5169,8 +5361,9 @@
 
 			try {
 				let isPrimaryPDF = await this.isPrimaryPDFAttachment(attachment);
+				let doiResult;
 				if (isPrimaryPDF && this.getBoolPref("autoWritePDFDOIMetadata", true)) {
-					await this.writeAttachmentPDFDOIMetadata(attachment, { silent: true });
+					doiResult = await this.writeAttachmentPDFDOIMetadata(attachment, { silent: true });
 				}
 
 				if (options.firstImport
@@ -5178,8 +5371,7 @@
 					&& this.getBoolPref("autoRenameNewAttachments", false)
 					&& !this._automaticCitationRenameHandledAttachmentIDs.has(Number(attachment.id))) {
 					let renameResult = await this.renameAttachmentByCitation(attachment, {
-						silent: true,
-						metadata: this._citationMetadataByItemID.get(Number(attachment.parentItem?.id))
+						silent: true, doiResult
 					});
 					if (renameResult.ok) {
 						this._automaticCitationRenameHandledAttachmentIDs.add(Number(attachment.id));
@@ -5202,9 +5394,6 @@
 			catch (e) {
 				Zotero.logError(e);
 			}
-			finally {
-				this._citationMetadataByItemID.delete(Number(attachment.parentItem?.id));
-			}
 		},
 
 		async writeAttachmentPDFDOIMetadata(attachment, options = {}) {
@@ -5223,11 +5412,9 @@
 			}
 
 			let doi = this.getAttachmentParentDOI(attachment);
-			if (!doi) {
-				return { ok: false, changed: false, reason: "父条目无 DOI" };
-			}
 
 			let result = await this.writePDFDOIMetadataWithPikepdf(path, doi);
+			if (result.ok && result.changed) await this.indexAttachmentFileID(attachment, { quiet: true });
 			if (result.ok && result.changed && !options.silent) {
 				this.showSoftReport(`已写入 PDF DOI 元数据：${PathUtils.filename(path)}`, 3000);
 			}
@@ -5584,8 +5771,51 @@
 			let outputPath = this.getTempTextPath("zotlink-pdf-metadata");
 			let scriptPath = this.getTempTextPath("zotlink-pdf-metadata").replace(/\.txt$/i, ".py");
 			let script = [
-				"import json, os, shutil, sys, tempfile, traceback",
+				"import json, os, re, shutil, sys, tempfile, traceback, html",
+				"from urllib.parse import urlsplit, unquote",
 				"path, doi, output = sys.argv[1], sys.argv[2], sys.argv[3]",
+				"def document_title(item, doi):",
+				"    \"\"\"Return the matching record's complete title without filename filtering.\"\"\"",
+				"    import html",
+				"    import re",
+				"",
+				"    if not doi or not isinstance(item, dict) or str(item.get(\"DOI\", \"\")).strip().casefold() != doi.strip().casefold():",
+				"        return None",
+				"",
+				"    def text(key):",
+				"        value = item.get(key)",
+				"        if isinstance(value, list):",
+				"            value = next((v for v in value if isinstance(v, str) and v.strip()), \"\")",
+				"        if not isinstance(value, str):",
+				"            return \"\"",
+				"        plain = re.sub(r\"</?[a-zA-Z][\\w:.-]*(?:\\s+[^<>]*)?/?>\", \"\", value)",
+				"        return \" \".join(html.unescape(plain).split())",
+				"",
+				"    main, sub = text(\"title\"), text(\"subtitle\")",
+				"    if not main or main.casefold() in {\"untitled\", \"[no title]\", \"no title\"}:",
+				"        return None",
+				"    if not sub or main.casefold() == sub.casefold():",
+				"        return main",
+				"    if re.search(r\"(?:[\\s:：—–-])\" + re.escape(sub) + r\"$\", main, re.I):",
+				"        return main",
+				"    sub = sub.lstrip(\":： \").strip()",
+				"    if not sub:",
+				"        return main",
+				"    end = main.rstrip(\"”’\\\"'）)]\")",
+				"    separator = \" \" if end.endswith((\"?\", \"？\", \"!\", \"！\", \".\", \"。\", \"…\", \":\", \"：\", \"—\", \"–\", \";\", \"；\")) else \": \"",
+				"    return main + separator + sub",
+				"def normalized_doi(value):",
+				"    text = str(value or '').strip()",
+				"    text = re.sub(r'^(?:doi\\s*:?\\s*|https?://(?:dx\\.)?doi\\.org/)', '', text, flags=re.I)",
+				"    return text if re.fullmatch(r'10\\.\\d{4,9}/\\S+', text, re.I) else ''",
+				"def doi_from_url(value):",
+				"    try:",
+				"        url = urlsplit(html.unescape(str(value or '').strip()))",
+				"        if url.scheme.lower() not in ('http', 'https') or url.netloc.lower() not in ('doi.org', 'dx.doi.org'):",
+				"            return ''",
+				"        return normalized_doi(unquote(url.path.lstrip('/')))",
+				"    except ValueError:",
+				"        return ''",
 				"def finish(**data):",
 				"    with open(output, 'w', encoding='utf-8') as f:",
 				"        json.dump(data, f, ensure_ascii=False)",
@@ -5595,22 +5825,50 @@
 				"    finish(ok=False, changed=False, reason='缺少 pikepdf', detail=str(e))",
 				"    sys.exit(0)",
 				"try:",
-				"    doi_url = 'https://doi.org/' + doi",
 				"    with pikepdf.Pdf.open(path, allow_overwriting_input=True) as pdf:",
 				"        info = pdf.docinfo",
-				"        existing_doi = str(info.get('/doi', '') or '').strip()",
-				"        existing_url = str(info.get('/doiURL', '') or '').strip()",
-				"        effective_doi = existing_doi or doi",
+				"        values = [(re.split(r'[/}:#]', str(key))[-1].lower(), str(value or '').strip()) for key, value in info.items()]",
+				"        if '/Metadata' in pdf.Root:",
+				"            with pdf.open_metadata(set_pikepdf_as_editor=False, update_docinfo=False) as meta:",
+				"                values.extend((re.split(r'[/}:#]', str(key))[-1].lower(), str(value or '').strip()) for key, value in meta.items())",
+				"        existing_doi = next((value for key, value in values if key == 'doi' and value), '')",
+				"        existing_url = next((value for key, value in values if key == 'doiurl' and value), '')",
+				"        effective_doi = normalized_doi(existing_doi) if existing_doi else next((doi_from_url(value) for key, value in values if key == 'doiurl' and doi_from_url(value)), '') or normalized_doi(doi)",
+				"        if existing_doi and not effective_doi:",
+				"            raise ValueError('PDF doi 字段存在但无效，请先修正；未使用 doiURL 覆盖')",
+				"        if not effective_doi:",
+				"            finish(ok=False, changed=False, reason='PDF 元数据及父条目均无有效 DOI')",
+				"            sys.exit(0)",
+				"        full_title = None",
+				"        try:",
+				"            from urllib.request import urlopen",
+				"            from urllib.parse import quote",
+				"            with urlopen(\"https://api.crossref.org/works/\" + quote(effective_doi, safe=\"\"), timeout=6) as response:",
+				"                full_title = document_title(json.load(response).get(\"message\"), effective_doi)",
+				"        except Exception:",
+				"            pass",
 				"        desired_url = 'https://doi.org/' + effective_doi",
 				"        def same_url(left, right):",
 				"            return str(left or '').strip().rstrip('/').lower() == str(right or '').strip().rstrip('/').lower()",
-				"        if existing_doi and existing_url and same_url(existing_url, desired_url):",
-				"            finish(ok=True, changed=False, reason='已存在完整 DOI metadata', existingDOI=existing_doi, existingDOIURL=existing_url)",
+				"        matching = (not full_title or str(info.get('/Title', '')) == full_title) and str(info.get('/doi', '')) == effective_doi and str(info.get('/doiURL', '')) == desired_url",
+				"        matching = matching and all(value == (effective_doi if key == 'doi' else desired_url) for key, value in values if key in ('doi', 'doiurl'))",
+				"        if matching:",
+				"            finish(ok=True, changed=False, reason='已存在完整 DOI metadata', effectiveDOI=effective_doi)",
 				"            sys.exit(0)",
-				"        if not existing_doi:",
-				"            info['/doi'] = doi",
-				"        if not same_url(existing_url, desired_url):",
-				"            info['/doiURL'] = desired_url",
+				"        if full_title:",
+				"            info[\"/Title\"] = full_title",
+				"        info['/doi'] = effective_doi",
+				"        info['/doiURL'] = desired_url",
+				"        for key in list(info.keys()):",
+				"            tail = re.split(r'[/}:#]', str(key))[-1].lower()",
+				"            if tail in ('doi', 'doiurl'):",
+				"                info[key] = effective_doi if tail == 'doi' else desired_url",
+				"        if '/Metadata' in pdf.Root:",
+				"            with pdf.open_metadata(set_pikepdf_as_editor=False, update_docinfo=False) as meta:",
+				"                for key in list(meta.keys()):",
+				"                    tail = re.split(r'[/}:#]', str(key))[-1].lower()",
+				"                    if tail in ('doi', 'doiurl'):",
+				"                        meta[key] = effective_doi if tail == 'doi' else desired_url",
 				"        fd, tmp_name = tempfile.mkstemp(prefix=os.path.splitext(os.path.basename(path))[0] + '.', suffix='.pdf', dir=os.path.dirname(path) or None)",
 				"        os.close(fd)",
 				"        try:",
@@ -5708,7 +5966,7 @@
 				"            fd, tmp_name = tempfile.mkstemp(prefix=os.path.splitext(os.path.basename(path))[0] + '.', suffix='.pdf', dir=os.path.dirname(path) or None)",
 				"            os.close(fd)",
 				"            try:",
-				"                pdf.save(tmp_name)",
+				"                pdf.save(tmp_name, fix_metadata_version=False)",
 				"                shutil.move(tmp_name, path)",
 				"            finally:",
 				"                if os.path.exists(tmp_name):",
@@ -6023,12 +6281,14 @@
 			let scriptPath = this.getTempTextPath("zotlink-pdf-doi").replace(/\.txt$/i, ".py");
 			let script = [
 				"import html, re, sys, zlib",
+				"from urllib.parse import urlsplit, unquote",
 				"path, output = sys.argv[1], sys.argv[2]",
 				"doi_re = re.compile(rb'10\\.\\d{4,9}/[-._;()/:A-Z0-9]+', re.I)",
 				"isbn_label_re = re.compile(r'ISBN(?:-1[03])?[:=]?\\s*([0-9X][0-9X\\s-]{8,24}[0-9X])', re.I)",
 				"isbn_run_re = re.compile(r'(?<!\\d)((?:97[89][0-9X\\s-]{10,24})|(?:[0-9][0-9X\\s-]{8,18}[0-9X]))(?!\\d)', re.I)",
 				"ref_re = re.compile(rb'(\\d+)\\s+(\\d+)\\s+obj\\b')",
 				"doi = ''",
+				"recognized_doi_metadata = False",
 				"isbn = ''",
 				"def decoded_texts(raw):",
 				"    out = []",
@@ -6041,18 +6301,35 @@
 				"        if text and text not in out:",
 				"            out.append(text)",
 				"    return out",
+				"def trim_doi(value):",
+				"    depth, boundary = 0, 0",
+				"    for i, char in enumerate(value):",
+				"        if char == '(': depth += 1",
+				"        elif char == ')' and depth:",
+				"            depth -= 1",
+				"            boundary = i + 1",
+				"    return value[:boundary] + value[boundary:].rstrip(').,;:]')",
 				"def clean(raw):",
 				"    candidates = []",
 				"    for text in decoded_texts(raw):",
 				"        text = html.unescape(text)",
 				"        for m in re.finditer(r'10\\.\\d{4,9}/[-._;()/:A-Z0-9]+', text, re.I):",
 				"            value = m.group(0).strip()",
-				"            value = re.sub(r'\\)/s/[a-z0-9_-]+.*$', '', value, flags=re.I)",
+				"            value = re.sub(r'\\)/s/[a-z0-9_-]+.*$', ')', value, flags=re.I)",
 				"            value = re.sub(r'/s/uri.*$', '', value, flags=re.I)",
-				"            value = value.rstrip(').,;:]')",
+				"            value = trim_doi(value)",
 				"            if value and value not in candidates:",
 				"                candidates.append(value)",
 				"    return max(candidates, key=len) if candidates else ''",
+				"def clean_doi_url(value):",
+				"    try:",
+				"        url = urlsplit(html.unescape(str(value or '').strip()))",
+				"        if url.scheme.lower() not in ('http', 'https') or url.netloc.lower() not in ('doi.org', 'dx.doi.org'):",
+				"            return ''",
+				"        value = unquote(url.path.lstrip('/'))",
+				"        return trim_doi(value) if re.fullmatch(r'10\\.\\d{4,9}/\\S+', value, re.I) else ''",
+				"    except ValueError:",
+				"        return ''",
 				"def isbn_checksum_ok(value):",
 				"    value = re.sub(r'[^0-9X]', '', value.upper())",
 				"    if len(value) == 13 and value.startswith(('978', '979')):",
@@ -6084,10 +6361,12 @@
 				"    except Exception:",
 				"        return '', ''",
 				"    explicit_doi = []",
+				"    explicit_doi_url = []",
 				"    explicit_isbn = []",
 				"    identifier_values = []",
 				"    fallback_values = []",
 				"    def remember(key, value):",
+				"        global recognized_doi_metadata",
 				"        key_text = html.unescape(str(key or '')).strip().lower().lstrip('/')",
 				"        value_text = str(value or '').strip()",
 				"        if not value_text:",
@@ -6095,7 +6374,11 @@
 				"        tail = re.split(r'[/}:#]', key_text)[-1]",
 				"        fallback_values.append(value_text)",
 				"        if tail == 'doi':",
+				"            recognized_doi_metadata = True",
 				"            explicit_doi.append(value_text)",
+				"        elif tail == 'doiurl':",
+				"            recognized_doi_metadata = True",
+				"            explicit_doi_url.append(value_text)",
 				"        elif tail == 'isbn':",
 				"            explicit_isbn.append(value_text)",
 				"        elif tail == 'identifier':",
@@ -6122,10 +6405,12 @@
 				"    except Exception:",
 				"        return '', ''",
 				"    doi = clean(joined(explicit_doi))",
-				"    if not doi:",
+				"    if not doi and not explicit_doi:",
+				"        doi = next((clean_doi_url(value) for value in explicit_doi_url if clean_doi_url(value)), '')",
+				"    if not doi and not explicit_doi:",
 				"        doi = clean(joined(identifier_values))",
-				"    if not doi:",
-				"        doi = clean(joined(fallback_values))",
+				"    if not doi and not explicit_doi:",
+				"        doi = clean(joined([value for value in fallback_values if value not in explicit_doi_url]))",
 				"    isbn = clean_isbn(joined(explicit_isbn))",
 				"    if not isbn:",
 				"        isbn = clean_isbn(joined(identifier_values))",
@@ -6245,11 +6530,11 @@
 				"    low = body[:4096].lower()",
 				"    return (b'/metadata' in low or b'/info' in low or b'xmpmeta' in low or b'rdf:' in low or b'prism:doi' in low or b'prism:isbn' in low or b'dc:identifier' in low or b'/doi' in low or b'/isbn' in low or b'/doi' in body.lower() or b'/isbn' in body.lower())",
 				"doi, isbn = identifier_from_pikepdf(path)",
-				"if doi or isbn:",
+				"if doi or isbn or recognized_doi_metadata:",
 				"    with open(output, 'w', encoding='utf-8') as out:",
 				"        if doi:",
 				"            out.write('doi\\t' + doi)",
-				"        else:",
+				"        elif isbn:",
 				"            out.write('isbn\\t' + isbn)",
 				"    sys.exit(0)",
 				"with open(path, 'rb') as f:",
@@ -6596,6 +6881,7 @@
 		},
 
 		async syncAttachmentMirrors(attachment, options = {}) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			if (!attachment?.isFileAttachment?.()) {
 				return { changed: false, reason: "不是文件附件" };
 			}
@@ -6714,7 +7000,9 @@
 				}
 			}
 
-			let recordChanged = !this.fileIDsEqual(record.fileID, locator.fileID)
+			let shortcutFiles = await this.identifyMirrors(shortcutPaths, desiredRecords, record.shortcutFiles);
+			let recordChanged = JSON.stringify(shortcutFiles) !== JSON.stringify(record.shortcutFiles || [])
+				|| !this.fileIDsEqual(record.fileID, locator.fileID)
 				|| !this.pathsEqual(record.primaryPath, primaryPath)
 				|| !this.samePathList(record.shortcutPaths || [], shortcutPaths)
 				|| (record.hardlinkPaths || []).length > 0;
@@ -6725,7 +7013,7 @@
 				fileID: locator.fileID,
 				path: primaryPath,
 				primaryPath,
-				shortcutPaths,
+				shortcutPaths, shortcutFiles,
 				hardlinkPaths: [],
 				fileName: PathUtils.filename(primaryPath),
 				updatedAt: new Date().toISOString()
@@ -6735,7 +7023,7 @@
 				index[attachment.key] = nextRecord;
 			}
 			if (changed && options.save !== false) {
-				this.setAttachmentFileIndex(index);
+				await this.setAttachmentFileIndex(index);
 			}
 			if (!movePending) {
 				this.clearPendingAttachmentMove(attachment.key);
@@ -6997,13 +7285,169 @@
 			return `${targetPath}.lnk`;
 		},
 
+		async identifyMirrors(paths, desired, previous = [], ids = null) {
+			if (!paths.length) return [];
+			ids ||= await this.getWindowsFileIDsWithPython(paths);
+			let mirrors = [];
+			for (let path of paths) {
+				let matches = desired.filter(d => this.pathsEqual(this.getParentPath(d.path), this.getParentPath(path)));
+				if (matches.length !== 1) continue;
+				let old = previous.find(m => this.pathsEqual(m.path, path));
+				let fileID = ids.get(this.normalizePathForCompare(path))?.fileID || old?.fileID;
+				if (fileID) mirrors.push({ path, fileID, collectionID: Number(matches[0].collectionID) });
+			}
+			return mirrors;
+		},
+
+		async recoverLegacyShortcut(record, desired, ids, inside) {
+			let paths = record.shortcutPaths;
+			let primary = record.primaryPath || record.path;
+			let missing = paths.filter(p => inside(p) && !ids.get(this.normalizePathForCompare(p))?.fileID
+				&& !record.shortcutFiles?.some(m => this.pathsEqual(m.path, p)));
+			if (missing.length !== 1 || await IOUtils.exists(missing[0])) return paths;
+			let candidates = desired.filter(d => !this.pathsEqual(d.path, primary)
+				&& !paths.some(p => this.pathsEqual(this.getParentPath(p), this.getParentPath(d.path))));
+			if (candidates.length !== 1) return paths;
+			let candidate = this.getShortcutPathForTargetPath(candidates[0].path);
+			if (!inside(candidate) || !this.pathsEqual(PathUtils.filename(candidate), PathUtils.filename(missing[0]))
+				|| !this.pathsEqual(await this.getShortcutTargetPath(candidate), primary)
+				|| !await this.getExistingPathWithFileID(primary, record.fileID)) return paths;
+			let locator = await this.getWindowsFileIDQuiet(candidate);
+			if (!locator?.fileID || await IOUtils.exists(missing[0])) return paths;
+			ids.set(this.normalizePathForCompare(candidate), locator);
+			return paths.map(p => p === missing[0] ? candidate : p);
+		},
+
+		async reconcileShortcutFiles(root, events = null, onStage = null) {
+			let records = Object.values(this.getAttachmentFileIndex()).filter(r => r.shortcutPaths?.length
+				&& this.isPathInsideRoot(r.primaryPath || r.path, root));
+			if (!records.length) return 0;
+			let key = p => this.normalizePathForCompare(p);
+			let inside = p => /\.lnk$/i.test(p) && this.isPathInsideRoot(p, root);
+			let paths = this.uniquePaths((events ? events.filter(e => ["Created","Renamed"].includes(e.kind)).map(e => e.path)
+				: records.flatMap(r => r.shortcutPaths)).filter(inside));
+			if (!paths.length) return 0;
+			let ids = await this.getWindowsFileIDsWithPython(paths);
+			let locations = new Map();
+			for (let path of paths) {
+				let id = ids.get(key(path))?.fileID;
+				if (id) locations.set(id, path);
+			}
+			let changes = {}, count = 0, offline;
+			let n = 0;
+			for (let record of records) {
+				onStage?.(`核对分身记录 ${++n}/${records.length}`);
+				if (!this._started || !this.pathsEqual(root, this.getAttachmentMoveRoot())) break;
+				try {
+					let old = record.shortcutFiles || [];
+					let primary = record.primaryPath || record.path;
+					if (events && !old.some(m => locations.has(m.fileID) && !this.pathsEqual(m.path, locations.get(m.fileID)))) continue;
+					let a = await this.getIndexedAttachment(record);
+					let parent = a?.parentItem;
+					if (!parent || parent.deleted || a.deleted || a.key !== record.key || this.isBindingPaused(a)
+						|| !this.pathsEqual(a.getFilePath(), primary)) continue;
+					let desired = this.getDesiredAttachmentPathRecords(a, PathUtils.filename(primary));
+					if (!desired.some(d => this.pathsEqual(d.path, primary))) continue;
+					// Backfill only known mirror paths. Never infer a move from a filename.
+					if (!events) {
+						let shortcutPaths = await this.recoverLegacyShortcut(record, desired, ids, inside);
+						let mirrors = await this.identifyMirrors(shortcutPaths.filter(inside), desired, old, ids);
+						for (let saved of old) {
+							if (!mirrors.some(m => this.pathsEqual(m.path, saved.path)) && record.shortcutPaths.includes(saved.path))
+								mirrors.push(saved);
+						}
+						count += mirrors.length;
+						if (JSON.stringify(mirrors) !== JSON.stringify(old)) changes[record.key] = { record, mirrors, shortcutPaths };
+					}
+					for (let m of old) {
+						if (!inside(m.path) || !record.shortcutPaths.some(p => this.pathsEqual(p, m.path))) continue;
+						let path = locations.get(m.fileID);
+						if ((events && !path) || (path && this.pathsEqual(path, m.path)) || await IOUtils.exists(m.path)) continue;
+						if (!path) path = await this.findFileOutsideRootByRecordedID(m.fileID, { path: m.path });
+						if (!path) {
+							offline ||= (async () => {
+								let files = (await this.listFilesRecursive(root)).filter(inside);
+								let found = await this.getWindowsFileIDsWithPython(files);
+								return new Map(files.map(p => [found.get(key(p))?.fileID, p]));
+							})();
+							path = (await offline).get(m.fileID);
+						}
+						if (!path || !inside(path)) continue;
+						let current = this.getAttachmentFileIndex()[record.key];
+						if (current?.shortcutFiles?.some(link => link.fileID === m.fileID && this.pathsEqual(link.path, m.path)))
+							await this.applyShortcutMove(root, current, a, m, path);
+					}
+				} catch (e) { Zotero.logError(e); }
+			}
+			let index = this.getAttachmentFileIndex(), dirty = false;
+			for (let { record, mirrors, shortcutPaths } of Object.values(changes)) {
+				if (index[record.key] !== record) continue;
+				index[record.key] = { ...record, shortcutPaths, shortcutFiles: mirrors };
+				dirty = true;
+			}
+			if (dirty) await this.setAttachmentFileIndex(index);
+			return count;
+		},
+
+		async applyShortcutMove(root, record, a, mirror, path) {
+			let parent = a.parentItem, primary = record.primaryPath || record.path;
+			let dir = this.getParentPath(path), from = this.getParentPath(mirror.path);
+			if (!this.isPathInsideRoot(path, root) || this.pathsEqual(dir, root)
+				|| !this.pathsEqual(await this.getShortcutTargetPath(path), primary)
+				|| !await this.getExistingPathWithFileID(primary, record.fileID)) return;
+			let source = mirror.collectionID;
+			let ids = parent.getCollections().map(Number);
+			let folder = id => PathUtils.join(root, ...this.getCollectionPathByID(id));
+			if (!ids.includes(source) || !ids.some(id => id !== source && this.pathsEqual(folder(id), this.getParentPath(primary)))) return;
+			let target = source;
+			let standard = this.getShortcutPathForTargetPath(PathUtils.join(dir, PathUtils.filename(primary)));
+			if (!this.pathsEqual(standard, path) && await IOUtils.exists(standard)
+				&& !this.pathsEqual(await this.getShortcutTargetPath(standard), primary)) return;
+			// A whole directory relocation keeps its collection ID.
+			if (!this.pathsEqual(folder(source), dir)) {
+				if (!this.pathsEqual(folder(source), from) || !await IOUtils.exists(from)) return;
+				target = ids.find(id => this.pathsEqual(folder(id), dir)) || Number(await this.ensureCollectionPath(null, dir.slice(root.length).split(/[\\/]+/).filter(Boolean)));
+				if (!target || !this.pathsEqual(folder(target), dir)) return;
+			}
+			let duplicate = target !== source && ids.includes(target);
+			if (duplicate && !this.pathsEqual(dir, this.getParentPath(primary))) {
+				let other = (record.shortcutFiles || []).find(m => m.collectionID === target && m.fileID !== mirror.fileID && this.pathsEqual(this.getParentPath(m.path), dir));
+				duplicate = !!other && !!await this.getExistingPathWithFileID(other.path, other.fileID)
+					&& this.pathsEqual(await this.getShortcutTargetPath(other.path), primary);
+			}
+			if (!this._started || !this.pathsEqual(root, this.getAttachmentMoveRoot()) || await IOUtils.exists(mirror.path)
+				|| !await this.getExistingPathWithFileID(path, mirror.fileID) || this.isBindingPaused(a)
+				|| this.getAttachmentFileIndex()[a.key] !== record || parent.deleted || a.deleted
+				|| this.getCollectionIDSignature(ids) !== this.getCollectionIDSignature(parent.getCollections())) return;
+			if (target !== source) {
+				parent.setCollections([...new Set([...ids.filter(id => id !== source), target])]);
+				await parent.saveTx();
+			}
+			if (duplicate && await this.getExistingPathWithFileID(path, mirror.fileID)
+				&& this.pathsEqual(await this.getShortcutTargetPath(path), primary)) await IOUtils.remove(path);
+			let index = this.getAttachmentFileIndex(), current = index[a.key];
+			if (current !== record || !this.pathsEqual(current.primaryPath || current.path, primary)) return;
+			let shortcutFiles = current.shortcutFiles.filter(m => m.fileID !== mirror.fileID);
+			let shortcutPaths = current.shortcutPaths.filter(p => !this.pathsEqual(p, mirror.path));
+			if (!duplicate) {
+				shortcutFiles.push({ path, fileID: mirror.fileID, collectionID: target });
+				shortcutPaths.push(path);
+			}
+			index[a.key] = { ...current, shortcutFiles, shortcutPaths: this.uniquePaths(shortcutPaths) };
+			await this.setAttachmentFileIndex(index);
+		},
+
 		async ensureShortcutPath(targetPath, shortcutPath, diagnostics = []) {
 			await IOUtils.makeDirectory(this.getParentPath(shortcutPath), { createAncestors: true });
 			let renamedShortcut = await this.findShortcutByTargetInDirectory(this.getParentPath(shortcutPath), targetPath, diagnostics);
 			if (renamedShortcut && !this.pathsEqual(renamedShortcut, shortcutPath)) {
 				try {
 					if (await IOUtils.exists(shortcutPath)) {
-						await IOUtils.remove(shortcutPath);
+						if (!this.pathsEqual(await this.getShortcutTargetPath(shortcutPath), targetPath)) {
+							diagnostics.push("目标位置存在其他快捷方式，未覆盖");
+							return renamedShortcut;
+						}
+						return shortcutPath;
 					}
 					await IOUtils.move(renamedShortcut, shortcutPath);
 					return shortcutPath;
@@ -7282,6 +7726,7 @@
 		},
 
 		async moveAttachmentFileInPlace(attachment, destinationDir) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			if (!attachment.isFileAttachment?.()) {
 				return { ok: false, reason: "不是文件附件" };
 			}
@@ -7306,7 +7751,7 @@
 				return { ok: false, reason: "无法生成唯一目标路径" };
 			}
 
-			await IOUtils.move(sourcePath, destinationPath);
+			await IOUtils.move(sourcePath, destinationPath, { noOverwrite: true });
 			try {
 				await this.updateAttachmentLinkedPath(attachment, destinationPath);
 				return { ok: true };
@@ -7314,7 +7759,7 @@
 			catch (e) {
 				Zotero.logError(e);
 				try {
-					await IOUtils.move(destinationPath, sourcePath);
+					await IOUtils.move(destinationPath, sourcePath, { noOverwrite: true });
 				}
 				catch (rollbackError) {
 					Zotero.logError(rollbackError);
@@ -7413,6 +7858,12 @@
 		},
 
 		async indexAllLibraryAttachmentFileIDs(options = {}) {
+			if (Zotero.isWin) {
+				this._windowsFolderIndexDirty = true;
+				if (!this._windowsReconcileBusy) {
+					await this.refreshWindowsCollectionFolderIndex(this.getAttachmentMoveRoot()).catch(error => Zotero.logError(error));
+				}
+			}
 			let attachments = await this.getAllUserFileAttachments();
 			if (!attachments.length) {
 				let result = { total: 0, indexed: 0, skipped: 0, alreadyIndexed: 0 };
@@ -7476,7 +7927,7 @@
 					let path = attachment.getFilePath();
 					let locator = path ? batchLocators.get(this.normalizePathForCompare(path)) : null;
 					let result = locator?.fileID
-						? this.recordAttachmentFileID(attachment, path, locator.fileID, {
+						? await this.recordAttachmentFileID(attachment, path, locator.fileID, {
 							index,
 							save: false
 						})
@@ -7517,7 +7968,7 @@
 				}
 			}
 
-			this.setAttachmentFileIndex(index);
+			await this.setAttachmentFileIndex(index);
 			let savedCount = Object.keys(this.getAttachmentFileIndex()).length;
 			let seconds = Math.round((Date.now() - startedAt) / 1000);
 			let reasonText = this.formatReasons(reasons);
@@ -7542,7 +7993,12 @@
 			this.showPreferenceAlert("附件机内码初始化结果", message);
 		},
 
+		operationNoticesEnabled() {
+			return !Zotero.Prefs || this.getBoolPref("showOperationNotices", true);
+		},
+
 		createProgressWindow(title, message) {
+			if (!this.operationNoticesEnabled()) return null;
 			try {
 				let progressWindow = new Zotero.ProgressWindow();
 				progressWindow.changeHeadline(this.formatProgressWindowTitle(title));
@@ -7600,28 +8056,33 @@
 			return `ZotLink - ${title}`;
 		},
 
-		async getAllUserFileAttachments() {
+		async getAllUserFileAttachments(onStage) {
 			let rows = await Zotero.DB.queryAsync(
 				"SELECT I.itemID FROM items I JOIN itemAttachments IA ON I.itemID=IA.itemID WHERE I.libraryID=? AND I.itemTypeID=(SELECT itemTypeID FROM itemTypes WHERE typeName='attachment')",
 				[Zotero.Libraries.userLibraryID]
 			);
 			let attachments = [];
-			for (let row of rows) {
+			for (let offset = 0; offset < rows.length; offset += 128) {
+				onStage?.(`读取附件 ${offset}/${rows.length}`);
+				let ids = rows.slice(offset, offset + 128).map(row => row.itemID || row.itemid || row[0]);
 				try {
-					let itemID = row.itemID || row.itemid || row[0];
-					let item = await Zotero.Items.getAsync(itemID);
-					if (item?.isFileAttachment?.()) {
-						attachments.push(item);
+					let items = await Zotero.Items.getAsync(ids);
+					attachments.push(...items.filter(item => item?.isFileAttachment?.()));
+				} catch (error) {
+					for (let id of ids) {
+						try {
+							let item = await Zotero.Items.getAsync(id);
+							if (item?.isFileAttachment?.()) attachments.push(item);
+						} catch (e) { Zotero.logError(e); }
 					}
 				}
-				catch (e) {
-					Zotero.logError(e);
-				}
+				if (onStage) await new Promise(resolve => setTimeout(resolve, 0));
 			}
 			return attachments;
 		},
 
 		async indexAttachmentFileID(attachment, options = {}) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			if (!attachment?.isFileAttachment?.()) {
 				return { ok: false, reason: "不是文件附件" };
 			}
@@ -7643,7 +8104,8 @@
 			return this.recordAttachmentFileID(attachment, path, locator.fileID, options);
 		},
 
-		recordAttachmentFileID(attachment, path, fileID, options = {}) {
+		async recordAttachmentFileID(attachment, path, fileID, options = {}) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			let index = options.index || this.getAttachmentFileIndex();
 			let existing = this.normalizeAttachmentIndexRecord(attachment, index[attachment.key]);
 			index[attachment.key] = {
@@ -7659,7 +8121,7 @@
 				updatedAt: new Date().toISOString()
 			};
 			if (options.save !== false) {
-				this.setAttachmentFileIndex(index);
+				await this.setAttachmentFileIndex(index);
 			}
 			return {
 				ok: true,
@@ -7668,19 +8130,130 @@
 			};
 		},
 
-		getAttachmentFileIndex() {
-			let raw = this.getPref("attachmentFileIndex", "{}");
-			try {
-				let index = JSON.parse(raw);
-				return index && typeof index === "object" && !Array.isArray(index) ? index : {};
+		parseAttachmentFileIndex(raw) {
+			let index = JSON.parse(raw);
+			if (!index || typeof index !== "object" || Array.isArray(index)) {
+				throw new Error("附件机内码索引格式无效");
 			}
-			catch (e) {
-				return {};
-			}
+			return index;
 		},
 
-		setAttachmentFileIndex(index) {
-			this.setPref("attachmentFileIndex", JSON.stringify(index));
+		getAttachmentFileIndexPath() {
+			return PathUtils.join(PathUtils.profileDir, "zotlink-attachment-file-index.json");
+		},
+
+		async loadAttachmentFileIndex() {
+			let path = this.getAttachmentFileIndexPath();
+			let readError;
+			for (let candidate of [path, path + ".bak"]) {
+				if (!await IOUtils.exists(candidate)) continue;
+				try {
+					let raw = await IOUtils.readUTF8(candidate);
+					this._attachmentIndex = this.parseAttachmentFileIndex(raw);
+					this._attachmentIndexPersisted = candidate === path ? raw : null;
+					if (candidate !== path) await this.setAttachmentFileIndex(this.getAttachmentFileIndex());
+					return;
+				}
+				catch (error) {
+					readError = error;
+					Zotero.logError(error);
+				}
+			}
+			if (readError) throw readError;
+			let legacy = this.getPref("attachmentFileIndex", "{}");
+			this._attachmentIndex = this.parseAttachmentFileIndex(legacy);
+			await this.setAttachmentFileIndex(this.getAttachmentFileIndex());
+		},
+
+		isBindingPaused(attachment) {
+			return !!(attachment?.deleted || attachment?.parentItem?.deleted
+				|| this._attachmentIndex?.[attachment?.key]?.bindingPaused);
+		},
+
+		async reconcileAttachmentBindings(startup = false) {
+			// Zotero 10 detects SELECT from the untrimmed SQL prefix.
+			let rows = await Zotero.DB.queryAsync(`SELECT i.key AS attachmentKey, i.itemID AS attachmentID, a.parentItemID AS parentID,
+					d.itemID AS trashID, p.itemID AS parentTrashID
+				FROM items i JOIN itemAttachments a ON a.itemID=i.itemID
+				LEFT JOIN deletedItems d ON d.itemID=i.itemID
+				LEFT JOIN deletedItems p ON p.itemID=a.parentItemID`);
+			if (!Array.isArray(rows) || rows.some(r => !r.attachmentKey)) throw new Error("无法核对附件索引");
+			if (!rows.length && Object.keys(this._attachmentIndex).length) {
+				let count = await Zotero.DB.valueQueryAsync("SELECT COUNT(*) FROM itemAttachments");
+				if (count !== 0) throw new Error("附件列表为空，已取消清理");
+			}
+			let live = new Map(rows.map(row => [row.attachmentKey, row]));
+			let index = { ...this._attachmentIndex };
+			this._attachmentIndexBaselines.set(index, this._attachmentIndex);
+			let owners = new Set(), paused = new Set(), conflicts = [];
+			let stats = { cleaned: 0, trashed: 0, conflicts: 0 };
+			// Active bindings win over restored attachments regardless of JSON order.
+			let entries = Object.entries(index).sort((a,b) => Number(!!a[1].bindingPaused) - Number(!!b[1].bindingPaused)
+				|| Number(b[1].itemID) - Number(a[1].itemID));
+			for (let [key, record] of entries) {
+				let row = live.get(key);
+				if (!row) {
+					stats.cleaned++;
+					delete index[key];
+					continue;
+				}
+				let reason = "";
+				let id = this.normalizeFileIDForCompare(record.fileID);
+				let volume = (record.primaryPath || record.path || "").slice(0,2).toLowerCase();
+				let identity = volume + "|" + id;
+				if (row.trashID || row.parentTrashID) reason = "trash";
+				else if (id && owners.has(identity)) reason = "conflict";
+				else if (id) owners.add(identity);
+				if (reason === "trash") stats.trashed++;
+				if (reason === "conflict") stats.conflicts++;
+				if (reason) {
+					paused.add(Number(row.attachmentID));
+					if (row.parentID) paused.add(Number(row.parentID));
+				}
+				if (reason === (record.bindingPaused || "")) continue;
+				let updated = { ...record };
+				if (reason) updated.bindingPaused = reason;
+				else delete updated.bindingPaused;
+				index[key] = updated;
+				if (reason === "conflict") conflicts.push(record.fileName || key);
+			}
+			this._pausedItemIDs = paused;
+			await this.setAttachmentFileIndex(index, true);
+			if (!startup && conflicts.length) this.showStatus("同一文件已由其他附件绑定，已暂停 " + conflicts.length
+				+ " 个重复绑定。请核对重复条目：" + conflicts.slice(0, 3).join("、"), 7000);
+			return stats;
+		},
+
+		getAttachmentFileIndex() {
+			let index = Object.fromEntries(Object.entries(this._attachmentIndex || {}).filter(([, r]) => !r.bindingPaused));
+			this._attachmentIndexBaselines.set(index, { ...index });
+			return index;
+		},
+
+		setAttachmentFileIndex(index, lifecycle = false) {
+			let baseline = this._attachmentIndexBaselines.get(index) || {};
+			let next = { ...this._attachmentIndex };
+			for (let [key, value] of Object.entries(index)) {
+				if (!lifecycle && (next[key]?.bindingPaused || (baseline[key] && !next[key]))) continue;
+				if (value !== baseline[key]) next[key] = value;
+			}
+			for (let key of Object.keys(baseline)) {
+				if (!Object.hasOwn(index, key) && next[key] === baseline[key]) delete next[key];
+			}
+			this._attachmentIndex = next;
+			this._attachmentIndexBaselines.set(index, { ...index });
+			let write = this._attachmentIndexWrite.catch(() => {}).then(async () => {
+				let path = this.getAttachmentFileIndexPath();
+				let raw = JSON.stringify(this._attachmentIndex);
+				if (raw === this._attachmentIndexPersisted) return;
+				if (this._attachmentIndexPersisted !== null) {
+					await IOUtils.writeUTF8(path + ".bak", this._attachmentIndexPersisted, { tmpPath: path + ".bak.tmp" });
+				}
+				await IOUtils.writeUTF8(path, raw, { tmpPath: path + ".tmp" });
+				this._attachmentIndexPersisted = raw;
+			});
+			this._attachmentIndexWrite = write;
+			return write;
 		},
 
 		normalizeAttachmentIndexRecord(attachment, record = {}) {
@@ -8348,6 +8921,14 @@ finally:
 		},
 
 		async repairAllLibraryAttachmentLinksByFileID(options = {}) {
+			if (Zotero.isWin && this._started) {
+				if (this._windowsReconcileTask) {
+					options.onStage?.("等待启动或分类同步完成");
+					await this._windowsReconcileTask;
+				}
+				options.onStage?.("核对分类文件夹机内码");
+				await this.refreshWindowsCollectionFolderIndex(this.getAttachmentMoveRoot()).catch(error => Zotero.logError(error));
+			}
 			let root = this.getAttachmentMoveRoot();
 			if (!root || !(await IOUtils.exists(root))) {
 				if (!options.silent) {
@@ -8356,7 +8937,8 @@ finally:
 				return { total: 0, repaired: 0, indexed: 0, outsideRoot: 0, unresolved: 0 };
 			}
 
-			let attachments = await this.getAllUserFileAttachments();
+			options.onStage?.("读取文库附件列表");
+			let attachments = await this.getAllUserFileAttachments(options.onStage);
 			let index = this.getAttachmentFileIndex();
 			let indexed = 0;
 			let repaired = 0;
@@ -8365,12 +8947,31 @@ finally:
 			let reasons = new Map();
 			this._fileIDMapCache = null;
 
+			let locators = new Map();
 			for (let i = 0; i < attachments.length; i++) {
+				if (i % 128 === 0) {
+					options.onStage?.(`批量读取附件机内码 ${i}/${attachments.length}`);
+					let paths = [];
+					for (let item of attachments.slice(i, i + 128)) {
+						try {
+							if (!this.isBindingPaused(item)) paths.push(item.getFilePath());
+						} catch (e) { Zotero.logError(e); }
+					}
+					locators = await this.getWindowsFileIDsWithPython(paths).catch(e => {
+						Zotero.logError(e);
+						return new Map();
+					});
+					await new Promise(resolve => setTimeout(resolve, 0));
+				}
 				let attachment = attachments[i];
 				try {
-					let record = this.normalizeAttachmentIndexRecord(attachment, index[attachment.key]);
+					let path = attachment.getFilePath();
+					let locator = path && locators.get(this.normalizePathForCompare(path));
+					let record = index[attachment.key];
 					if (!record?.fileID) {
-						let result = await this.indexAttachmentFileID(attachment, {
+						let result = locator?.fileID
+							? await this.recordAttachmentFileID(attachment, path, locator.fileID, { index, save: false })
+							: await this.indexAttachmentFileID(attachment, {
 							quiet: true,
 							index,
 							save: false
@@ -8389,7 +8990,7 @@ finally:
 					let result = await this.repairAttachmentLinkByFileID(attachment, {
 						silent: true,
 						index,
-						notifyOutsideRoot: false
+						notifyOutsideRoot: false, locators
 					});
 					if (result.ok) {
 						repaired++;
@@ -8407,16 +9008,20 @@ finally:
 					unresolved++;
 					this.countReason(reasons, e.message || "异常");
 				}
-
-				let processed = i + 1;
-				if (processed === 1 || processed === attachments.length || processed % 10 === 0) {
-					options.onProgress?.({ processed, total: attachments.length });
+				finally {
+					let processed = i + 1;
+					if (processed === 1 || processed === attachments.length || processed % 10 === 0) {
+						options.onProgress?.({ processed, total: attachments.length });
+					}
 				}
 			}
 
-			this.setAttachmentFileIndex(index);
+			options.onStage?.("保存附件索引");
+			await this.setAttachmentFileIndex(index);
 			let reasonText = this.formatReasons(reasons);
-			let message = `全库附件链接检查完成：共检查 ${attachments.length} 个附件，补录机内码 ${indexed} 个，修复链接 ${repaired} 个，根目录外 ${outsideRoot} 个，无法定位 ${unresolved} 个${reasonText ? "：" + reasonText : ""}。`;
+			options.onStage?.("核对快捷方式分身");
+			let mirrors = await this.reconcileShortcutFiles(root, null, options.onStage);
+			let message = `全库附件链接检查完成：核对分身机内码 ${mirrors} 个，共检查 ${attachments.length} 个附件，补录机内码 ${indexed} 个，修复链接 ${repaired} 个，根目录外 ${outsideRoot} 个，无法定位 ${unresolved} 个${reasonText ? "：" + reasonText : ""}。`;
 			if (!options.silent) {
 				this.showSoftReport(message, 10000);
 			}
@@ -8424,6 +9029,7 @@ finally:
 		},
 
 		async repairAttachmentLinkByFileID(attachment, options = {}) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			let root = this.getAttachmentMoveRoot();
 			if (!root || !(await IOUtils.exists(root))) {
 				return { ok: false, reason: "附件顶层路径不存在" };
@@ -8442,7 +9048,8 @@ finally:
 			let fileID = this.normalizeFileIDForCompare(record.fileID);
 			let currentPath = attachment.getFilePath();
 			if (currentPath && await IOUtils.exists(currentPath)) {
-				let currentLocator = await this.getWindowsFileID(currentPath, { quiet: true });
+				let currentLocator = options.locators?.get(this.normalizePathForCompare(currentPath))
+						|| await this.getWindowsFileID(currentPath, { quiet: true });
 				if (currentLocator.fileID && this.fileIDsEqual(currentLocator.fileID, fileID)) {
 					if (!this.isPathInsideRoot(currentPath, root)) {
 						if (options.notifyOutsideRoot) {
@@ -8451,17 +9058,21 @@ finally:
 						return { ok: false, current: true, outsideRoot: true, path: currentPath, reason: "附件位于顶层路径外" };
 					}
 					if (!this.pathsEqual(record.primaryPath, currentPath)) {
-						this.updateAttachmentFileIndexPath(attachment, record, currentPath, index, !options.index);
+						await this.syncItemCollectionFromAttachmentPath(attachment, currentPath, root, record.primaryPath);
+						await this.updateAttachmentFileIndexPath(attachment, record, currentPath, index, !options.index);
 					}
-					await this.syncItemCollectionFromAttachmentPath(attachment, currentPath, root);
+					else if (!options.locators || !this.getDesiredAttachmentPathRecords(attachment, PathUtils.filename(currentPath))
+						.some(d => this.pathsEqual(d.path, currentPath))) {
+						await this.syncItemCollectionFromAttachmentPath(attachment, currentPath, root);
+					}
 					return { ok: false, current: true, reason: "当前链接未丢失" };
 				}
 			}
 
-			let foundPath = await this.findFileByRecordedID(fileID, root, record, options);
-			if (!foundPath) {
-				foundPath = await this.findFileOutsideRootByRecordedID(fileID, record);
-			}
+			let directPath = options.watchedPath || await this.findFileOutsideRootByRecordedID(fileID, record);
+			let foundPath = directPath && this.isPathInsideRoot(directPath, root)
+				? directPath
+				: (await this.findFileByRecordedID(fileID, root, record, options)) || directPath;
 			if (!foundPath) {
 				return { ok: false, reason: "未找到匹配机内码的文件" };
 			}
@@ -8472,22 +9083,27 @@ finally:
 				return { ok: false, outsideRoot: true, path: foundPath, reason: "附件位于顶层路径外" };
 			}
 
+			let previousPath = record.primaryPath || currentPath;
 			await this.updateAttachmentLinkedPath(attachment, foundPath);
-			this.updateAttachmentFileIndexPath(attachment, record, foundPath, index, !options.index);
-			let collectionID = await this.syncItemCollectionFromAttachmentPath(attachment, foundPath, root);
+			let collectionID = await this.syncItemCollectionFromAttachmentPath(attachment, foundPath, root, previousPath);
+			await this.updateAttachmentFileIndexPath(attachment, record, foundPath, index, !options.index);
 			await this.syncAttachmentMirrors(attachment, {
 				index,
 				save: false,
 				preferredCollectionID: collectionID || undefined
 			});
 			if (!options.index) {
-				this.setAttachmentFileIndex(index);
+				await this.setAttachmentFileIndex(index);
 			}
 			Zotero.getActiveZoteroPane()?.itemsView?.refreshAndMaintainSelection?.();
 			if (!options.silent) {
 				this.showStatus("已自动修复附件链接");
 			}
-			return { ok: true, path: foundPath };
+			let movedToCollectionID = previousPath
+				&& this.isPathInsideRoot(previousPath, root)
+				&& !this.pathsEqual(this.getParentPath(previousPath), this.getParentPath(foundPath))
+				? collectionID : null;
+			return { ok: true, path: foundPath, movedToCollectionID };
 		},
 
 		isPathInsideRoot(path, root) {
@@ -8497,7 +9113,8 @@ finally:
 				&& (normalizedPath === normalizedRoot || normalizedPath.startsWith(normalizedRoot + "/")));
 		},
 
-		async syncItemCollectionFromAttachmentPath(attachment, path, root) {
+		async syncItemCollectionFromAttachmentPath(attachment, path, root, previousPath = "") {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			if (!this.isPathInsideRoot(path, root)) {
 				return null;
 			}
@@ -8517,8 +9134,24 @@ finally:
 				return null;
 			}
 			let existing = new Set((parent.getCollections?.() || []).map(Number));
+			let sourceDir = previousPath && this.isPathInsideRoot(previousPath, root)
+				? this.getParentPath(previousPath) : "";
+			let changed = false;
+			if (sourceDir && !this.pathsEqual(sourceDir, parentPath)) {
+				for (let id of existing) {
+					if (id === Number(collectionID)) continue;
+					let sourceSegments = await this.getCollectionPathByIDAsync(id);
+					if (sourceSegments.length && this.pathsEqual(PathUtils.join(root, ...sourceSegments), sourceDir)) {
+						parent.removeFromCollection(id);
+						changed = true;
+					}
+				}
+			}
 			if (!existing.has(Number(collectionID))) {
 				parent.addToCollection(collectionID);
+				changed = true;
+			}
+			if (changed) {
 				await parent.saveTx();
 			}
 			return Number(collectionID);
@@ -8538,16 +9171,23 @@ finally:
 				}
 			}
 			for (let drive of drives) {
-				let result = await this.execDiagnosticCommand("C:\\Windows\\System32\\fsutil.exe", [
-					"file",
-					"queryFileNameById",
-					drive,
-					nativeFileID
-				]);
-				let match = String(result.text || "").match(/(?:\\\\\?\\)?([A-Z]:\\[^\r\n]+)/i);
-				let path = match ? match[1].trim() : "";
-				if (path && await IOUtils.exists(path)) {
-					return path;
+				if (!/^0x[0-9a-f]+$/i.test(nativeFileID)) continue;
+				try {
+					let output = this.getTempTextPath("zotlink-fileid-path");
+					let escapedOutput = this.escapePowerShellSingleQuotedString(output);
+					let result = await this.runHiddenPowerShellToOutput(
+						`fsutil file queryFileNameById '${drive}' '${nativeFileID}' 2>&1 | Out-File -LiteralPath '${escapedOutput}' -Encoding utf8`,
+						output
+					);
+					let match = String(result || "").match(/(?:\\\\\?\\)?([A-Z]:\\[^\r\n]+)/i);
+					let path = match ? match[1].trim() : "";
+					if (path && await IOUtils.exists(path)) {
+						let locator = await this.getWindowsFileIDQuiet(path);
+						if (this.fileIDsEqual(locator.fileID, fileID)) return path;
+					}
+				}
+				catch (error) {
+					Zotero.logError(error);
 				}
 			}
 			return "";
@@ -8569,16 +9209,20 @@ finally:
 					continue;
 				}
 				seen.add(dir.toLowerCase());
-				let map = await this.buildFileIDMap(dir, { quiet: true, useCache: dir === root });
+				let map = await this.buildFileIDMap(dir, {
+					quiet: true,
+					useCache: dir === root && !options.refreshFileIDMap
+				});
 				let foundPath = this.findPathInFileIDMap(map, fileID);
-				if (foundPath) {
+				if (foundPath && await IOUtils.exists(foundPath)) {
 					return foundPath;
 				}
 			}
 			return "";
 		},
 
-		updateAttachmentFileIndexPath(attachment, record, path, index = null, save = true) {
+		async updateAttachmentFileIndexPath(attachment, record, path, index = null, save = true) {
+			if (this.isBindingPaused(attachment)) return { ok: false, changed: false, reason: "附件绑定已暂停" };
 			index = index || this.getAttachmentFileIndex();
 			record = this.normalizeAttachmentIndexRecord(attachment, record);
 			index[attachment.key] = {
@@ -8593,7 +9237,7 @@ finally:
 				updatedAt: new Date().toISOString()
 			};
 			if (save) {
-				this.setAttachmentFileIndex(index);
+				await this.setAttachmentFileIndex(index);
 			}
 		},
 
@@ -8636,7 +9280,7 @@ finally:
 			return fileIDs;
 		},
 
-		async listFilesRecursive(root) {
+		async listFilesRecursive(root, directoriesOnly = false) {
 			let results = [];
 			let stack = [root];
 			while (stack.length) {
@@ -8660,8 +9304,9 @@ finally:
 					}
 					if (stat.type === "directory") {
 						stack.push(child);
+						if (directoriesOnly) results.push(child);
 					}
-					else if (stat.type === "regular") {
+					else if (!directoriesOnly && stat.type === "regular") {
 						results.push(child);
 					}
 				}
@@ -8687,7 +9332,7 @@ finally:
 				Components.interfaces.nsIContentPolicy.TYPE_OTHER
 			);
 			let source = await Zotero.File.getContentsAsync(channel, "UTF-8");
-			if (typeof source !== "string" || !source.includes("param([string]$Folder)")) {
+			if (typeof source !== "string" || !source.includes("param([string]$Folder")) {
 				throw new Error("无法从 XPI 读取 Windows 右键助手脚本");
 			}
 			await IOUtils.write(helper, this.encodeUTF16LEWithBOM(source));
@@ -8695,25 +9340,31 @@ finally:
 				'Set shell = CreateObject("WScript.Shell")',
 				'If WScript.Arguments.Count = 0 Then WScript.Quit',
 				`command = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""${this.escapeVBScriptString(helper)}"" """ & WScript.Arguments(0) & """"`,
+				'If WScript.Arguments.Count > 1 Then command = command & " " & WScript.Arguments(1)',
 				'shell.Run command, 0, False'
 			].join("\r\n");
 			await IOUtils.write(runner, new TextEncoder().encode(vbs));
 			await this.installWindowsPDFHelpers();
 			let output = this.getTempTextPath("zotlink-menu-register");
-			let command = `"C:\\Windows\\System32\\wscript.exe" "${runner}" "%1"`;
-			await this.runHiddenPowerShellToOutput([
-				"$ErrorActionPreference = 'Stop'",
-				"$key = 'HKCU:\\Software\\Classes\\Directory\\shell\\ZotLinkLocateCollection'",
-				"New-Item -Path ($key + '\\command') -Force | Out-Null",
-				"Set-Item -LiteralPath $key -Value '定位到 Zotero 分类'",
-				`New-ItemProperty -LiteralPath $key -Name 'AppliesTo' -PropertyType String -Value '${this.escapePowerShellSingleQuotedString(this.getWindowsFolderMenuCondition())}' -Force | Out-Null`,
-				`Set-Item -LiteralPath ($key + '\\command') -Value '${this.escapePowerShellSingleQuotedString(command)}'`,
-				`if ((Get-Item -LiteralPath ($key + '\\command')).GetValue('') -ne '${this.escapePowerShellSingleQuotedString(command)}') { throw '右键命令写入校验失败' }`,
-				`'OK' | Out-File -LiteralPath '${this.escapePowerShellSingleQuotedString(output)}' -Encoding utf8`
-			].join("\r\n"), output);
+			let condition = this.escapePowerShellSingleQuotedString(this.getWindowsFolderMenuCondition());
+			let script = ["$ErrorActionPreference = 'Stop'"];
+			for (let [key, argument] of WINDOWS_LOCATE_COLLECTION_MENUS) {
+				let command = this.escapePowerShellSingleQuotedString(`"C:\\Windows\\System32\\wscript.exe" "${runner}" "${argument}"`);
+				script.push(`$key = '${key}'`,
+					"New-Item -Path ($key + '\\command') -Force | Out-Null",
+					"Set-Item -LiteralPath $key -Value '定位到Zotero分类(&Z)'",
+					"if ((Get-Item -LiteralPath $key).GetValue('') -cne '定位到Zotero分类(&Z)') { throw 'Folder mnemonic verification failed' }",
+					argument === "%V"
+						? "Remove-ItemProperty -LiteralPath $key -Name 'AppliesTo' -ErrorAction SilentlyContinue"
+						: `New-ItemProperty -LiteralPath $key -Name 'AppliesTo' -PropertyType String -Value '${condition}' -Force | Out-Null`,
+					`Set-Item -LiteralPath ($key + '\\command') -Value '${command}'`,
+					`if ((Get-Item -LiteralPath ($key + '\\command')).GetValue('') -ne '${command}') { throw '右键命令写入校验失败' }`);
+			}
+			script.push(`'OK' | Out-File -LiteralPath '${this.escapePowerShellSingleQuotedString(output)}' -Encoding utf8`);
+			await this.runHiddenPowerShellToOutput(script.join("\r\n"), output);
 			await this.registerWindowsPDFMenus();
 			await IOUtils.write(PathUtils.join(PathUtils.tempDir, "zotlink-windows-menu-registration-latest.txt"),
-				new TextEncoder().encode(`注册成功：${new Date().toISOString()}\n助手：${helper}\n启动器：${runner}\n注册键：HKCU\\Software\\Classes\\Directory\\shell\\ZotLinkLocateCollection\n命令：${command}`));
+				new TextEncoder().encode(`注册成功：${new Date().toISOString()}\n助手：${helper}\n启动器：${runner}\n注册键：${WINDOWS_LOCATE_COLLECTION_MENUS.map(([key]) => key).join(", ")}`));
 		},
 
 		getWindowsFolderMenuCondition() {
@@ -8735,6 +9386,7 @@ finally:
 				let source = await Zotero.File.getContentsAsync(channel, "UTF-8");
 				await IOUtils.write(target, new TextEncoder().encode(source));
 			}
+			await this.writeRenameTemplate();
 			let script = PathUtils.join(dir, "pdf", "runner.py");
 			let vbs = [
 				'On Error Resume Next',
@@ -8746,13 +9398,14 @@ finally:
 				'  command = command & " """ & WScript.Arguments(i) & """"',
 				'Next',
 				'shell.Run command, 0, False',
-				'If Err.Number <> 0 Then MsgBox "Python launcher unavailable. Install Python with the Windows py launcher, then install pikepdf, pypdf and requests.", 48, "ZotLink"'
+				'If Err.Number <> 0 Then MsgBox "Python launcher unavailable. Install Python with the Windows py launcher, then install pikepdf, pypdf, requests and pydfdoi 0.1.4 or later.", 48, "ZotLink"'
 			].join("\r\n");
 			await IOUtils.write(PathUtils.join(dir, "pdf.vbs"), this.encodeUTF16LEWithBOM(vbs));
 		},
 
 		async registerWindowsPDFMenus() {
 			let runner = PathUtils.join(this.getWindowsFolderMenuDirectory(), "pdf.vbs");
+			let folderRunner = PathUtils.join(this.getWindowsFolderMenuDirectory(), "folder.vbs");
 			let output = this.getTempTextPath("zotlink-pdf-menu-register");
 			let script = [
 				"$ErrorActionPreference = 'Stop'",
@@ -8763,17 +9416,34 @@ finally:
 				"New-ItemProperty -LiteralPath $key -Name 'MUIVerb' -Value 'ZotLink' -Force | Out-Null",
 				"New-ItemProperty -LiteralPath $key -Name 'SubCommands' -Value '' -Force | Out-Null"
 			];
-			let actions = [["01_DOI", "Update DOI metadata only", "doi-metadata-only"],
-				["02_Rename", "Rename article/book", "rename"], ["03_Labels", "Align PDF page labels", "page-labels"]];
+			script.push("$old = $key + '\\shell\\02_Rename'",
+				"if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }");
+			let actions = [["01_DOI", "&Update DOI metadata only", "doi-metadata-only"],
+				["02_RenamePlus", "&Rename article/book", "rename-plus"], ["03_Labels", "&Align PDF page labels", "page-labels"]];
 			for (let [id, title, mode] of actions) {
 				let command = `"C:\\Windows\\System32\\wscript.exe" "${runner}" ${mode} "%1"`;
 				script.push(`$entry = $key + '\\shell\\${id}'`,
 					"New-Item -Path ($entry + '\\command') -Force | Out-Null",
 					`New-ItemProperty -LiteralPath $entry -Name 'MUIVerb' -Value '${title}' -Force | Out-Null`,
+					`if ((Get-Item -LiteralPath $entry).GetValue('MUIVerb') -cne '${title}') { throw 'PDF menu mnemonic verification failed' }`,
 					"New-ItemProperty -LiteralPath $entry -Name 'MultiSelectModel' -Value 'Document' -Force | Out-Null",
 					`Set-Item -LiteralPath ($entry + '\\command') -Value '${this.escapePowerShellSingleQuotedString(command)}'`,
 					`if ((Get-Item -LiteralPath ($entry + '\\command')).GetValue('') -ne '${this.escapePowerShellSingleQuotedString(command)}') { throw 'PDF menu verification failed' }`);
 			}
+			let locateCommand = this.escapePowerShellSingleQuotedString(`"C:\\Windows\\System32\\wscript.exe" "${folderRunner}" "%1" locate-pdf`);
+			script.push(`$entry = '${WINDOWS_LOCATE_PDF}'`,
+				"New-Item -Path ($entry + '\\command') -Force | Out-Null",
+				"Set-Item -LiteralPath $entry -Value '定位到Zotero条目(&G)'",
+				"New-ItemProperty -LiteralPath $entry -Name 'MultiSelectModel' -Value 'Single' -Force | Out-Null",
+				`New-ItemProperty -LiteralPath $entry -Name 'AppliesTo' -Value '${this.escapePowerShellSingleQuotedString(this.getWindowsFolderMenuCondition())}' -Force | Out-Null`,
+				`Set-Item -LiteralPath ($entry + '\\command') -Value '${locateCommand}'`,
+				`if ((Get-Item -LiteralPath ($entry + '\\command')).GetValue('') -ne '${locateCommand}') { throw 'PDF locate verification failed' }`);
+			let importCommand = `"C:\\Windows\\System32\\wscript.exe" "${folderRunner}" "%1" import-pdf`;
+			script.push("$entry = $key + '\\shell\\04_Import'", "New-Item -Path ($entry + '\\command') -Force | Out-Null",
+				"New-ItemProperty -LiteralPath $entry -Name 'MUIVerb' -Value 'Add PDF to &Zotero' -Force | Out-Null",
+					`if ((Get-Item -LiteralPath $entry).GetValue('MUIVerb') -cne 'Add PDF to &Zotero') { throw 'PDF menu mnemonic verification failed' }`,
+				"New-ItemProperty -LiteralPath $entry -Name 'MultiSelectModel' -Value 'Single' -Force | Out-Null",
+				`Set-Item -LiteralPath ($entry + '\\command') -Value '${this.escapePowerShellSingleQuotedString(importCommand)}'`);
 			script.push(`'OK' | Out-File -LiteralPath '${this.escapePowerShellSingleQuotedString(output)}' -Encoding utf8`);
 			await this.runHiddenPowerShellToOutput(script.join("\r\n"), output);
 		},
@@ -8784,7 +9454,9 @@ finally:
 			let output = this.getTempTextPath("zotlink-menu-condition");
 			await this.runHiddenPowerShellToOutput([
 				"$ErrorActionPreference = 'Stop'",
-				"$key = 'HKCU:\\Software\\Classes\\Directory\\shell\\ZotLinkLocateCollection'",
+				`$key = '${WINDOWS_LOCATE_PDF}'`,
+				`if (Test-Path -LiteralPath $key) { New-ItemProperty -LiteralPath $key -Name 'AppliesTo' -PropertyType String -Value '${this.escapePowerShellSingleQuotedString(this.getWindowsFolderMenuCondition())}' -Force | Out-Null }`,
+				`$key = '${WINDOWS_LOCATE_COLLECTION_MENUS[0][0]}'`,
 				`if (Test-Path -LiteralPath $key) { New-ItemProperty -LiteralPath $key -Name 'AppliesTo' -PropertyType String -Value '${this.escapePowerShellSingleQuotedString(this.getWindowsFolderMenuCondition())}' -Force | Out-Null }`,
 				`'OK' | Out-File -LiteralPath '${this.escapePowerShellSingleQuotedString(output)}' -Encoding utf8`
 			].join("\r\n"), output);
@@ -8795,8 +9467,10 @@ finally:
 			let output = this.getTempTextPath("zotlink-menu-remove");
 			await this.runHiddenPowerShellToOutput([
 				"$ErrorActionPreference = 'Stop'",
-				"$key = 'HKCU:\\Software\\Classes\\Directory\\shell\\ZotLinkLocateCollection'",
-				"if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }",
+				...[...WINDOWS_LOCATE_COLLECTION_MENUS, [WINDOWS_LOCATE_PDF]].flatMap(([key]) => [
+					`$key = '${key}'`,
+					"if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }"
+				]),
 				"$pdfKey = 'HKCU:\\Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\ZotLink'",
 				"if (Test-Path -LiteralPath $pdfKey) { Remove-Item -LiteralPath $pdfKey -Recurse -Force }",
 				`'OK' | Out-File -LiteralPath '${this.escapePowerShellSingleQuotedString(output)}' -Encoding utf8`
@@ -8804,7 +9478,7 @@ finally:
 			let dir = this.getWindowsFolderMenuDirectory();
 			if (await IOUtils.exists(dir)) {
 				// Only remove helper files released by this plugin; retain unexpected user files.
-				for (let file of WINDOWS_PDF_FILES) {
+				for (let file of [...WINDOWS_PDF_FILES, "rename.json"]) {
 					let path = PathUtils.join(dir, "pdf", ...file.split("/"));
 					if (await IOUtils.exists(path)) await IOUtils.remove(path);
 				}
@@ -8819,7 +9493,7 @@ finally:
 					}
 				}
 				for (let file of await IOUtils.getChildren(dir)) {
-					if (/^(root\.json|pdf\.vbs|pdf-batch\.lock|pdf-report-latest\.json|pdf-[a-f0-9]{64}\.lock|folder\.(ps1|vbs)|[a-f0-9]{32}\.(request\.json|response\.json|pdf-result\.json|pdf-task\.json|tmp))$/i.test(PathUtils.filename(file))) {
+					if (/^(root\.json|pdf\.vbs|pdf-batch\.lock|pdf-report-latest\.json|pdf-[a-f0-9]{64}\.lock|folder\.(ps1|vbs)|[a-f0-9]{32}\.(request\.json|response\.json|status\.json|pdf-result\.json|pdf-task\.json|tmp))$/i.test(PathUtils.filename(file))) {
 						await IOUtils.remove(file);
 					}
 				}
@@ -8827,13 +9501,917 @@ finally:
 			}
 		},
 
+		getWindowsCollectionFolderIndex(root) {
+			try {
+				let saved = JSON.parse(this.getPref("collectionFolderFileIndex", "{}"));
+				return this.pathsEqual(saved.root, root) ? saved.folders || {} : {};
+			}
+			catch (error) {
+				Zotero.logError(error);
+				return {};
+			}
+		},
+
+		async recordSelectedCollectionFolderFileID(pane) {
+			let progress;
+			let message;
+			try {
+				pane ||= Zotero.getActiveZoteroPane();
+				let id = pane && this.getSelectedCollectionID(pane);
+				let root = this.getAttachmentMoveRoot();
+				if (!id || !root) throw new Error("请先选择个人文库中的分类并设置附件顶层路径");
+				progress = this.showStatus(this._windowsReconcileTask
+					? "正在等待后台启动补查结束，随后记录选中文件夹机内码…"
+					: "正在读取选中文件夹机内码…", 12000);
+				await this._windowsReconcileTask;
+				let record = (await this.buildCollectionPathSnapshotAsync()).get(Number(id));
+				if (!record?.path?.length) throw new Error("未找到个人文库中的有效分类");
+				let path = PathUtils.join(root, ...record.path);
+				if (!this.isPathInsideRoot(path, root)
+					|| this.pathsEqual(path, root)
+					|| (await IOUtils.stat(path).catch(() => null))?.type !== "directory") {
+					throw new Error("找不到该分类对应的磁盘文件夹");
+				}
+				let { fileID } = await this.getWindowsFileIDQuiet(path);
+				if (!fileID) throw new Error("无法读取该文件夹的机内码");
+				await this._windowsReconcileTask;
+				let current = (await this.buildCollectionPathSnapshotAsync()).get(Number(id));
+				if (!current?.path?.length || !this.pathsEqual(root, this.getAttachmentMoveRoot())
+					|| !this.pathsEqual(path, PathUtils.join(root, ...current.path))) {
+					throw new Error("分类路径已变化，请重新执行");
+				}
+				let folders = this.getWindowsCollectionFolderIndex(root);
+				folders[id] = { path, fileID };
+				this.setPref("collectionFolderFileIndex", JSON.stringify({ root, folders }));
+				message = `已记录文件夹机内码：\n${fileID}  ${PathUtils.filename(path)}`;
+			}
+			catch (error) {
+				message = `记录文件夹机内码失败：${error.message || error}`;
+			}
+			finally {
+				progress?.close?.();
+			}
+			await this.showMoveReport(message);
+		},
+
+		async refreshWindowsCollectionFolderIndex(root) {
+			if (!root || !await IOUtils.exists(root)) return;
+			let saved = this.getWindowsCollectionFolderIndex(root);
+			let snapshot = await this.buildCollectionPathSnapshotAsync();
+			let folders = {};
+			let paths = new Map();
+			for (let [id, record] of snapshot) {
+				let path = PathUtils.join(root, ...record.path);
+				if (saved[id]?.fileID && this.pathsEqual(saved[id].path, path)) {
+					folders[id] = saved[id];
+				}
+				else if ((await IOUtils.stat(path).catch(() => null))?.type === "directory") {
+					paths.set(id, path);
+				}
+				else if (saved[id]?.fileID) {
+					folders[id] = saved[id];
+				}
+			}
+			let entries = [...paths];
+			for (let offset = 0; offset < entries.length; offset += 128) {
+				let batch = entries.slice(offset, offset + 128);
+				let ids = await this.getWindowsFileIDsWithPython(batch.map(([, path]) => path));
+				for (let [id, path] of batch) {
+					let fileID = ids.get(this.normalizePathForCompare(path))?.fileID;
+					if (fileID) folders[id] = { path, fileID };
+					else if (saved[id]?.fileID) folders[id] = saved[id];
+				}
+			}
+			if (this._started && this.pathsEqual(root, this.getAttachmentMoveRoot())) {
+				this.setPref("collectionFolderFileIndex", JSON.stringify({ root, folders }));
+			}
+		},
+
+		async reconcileWindowsPathsOnStartup(root, observedFolders = null) {
+			let startedAt = Date.now();
+			let active = () => this._started && this.pathsEqual(root, this.getAttachmentMoveRoot());
+			let snapshot = await this.buildCollectionPathSnapshotAsync();
+			let folders = this.getWindowsCollectionFolderIndex(root);
+			let missing = [];
+			for (let [id, record] of Object.entries(folders)) {
+				if (!active()) return;
+				let current = snapshot.get(Number(id));
+				if (!current || !this.pathsEqual(PathUtils.join(root, ...current.path), record.path)) continue;
+				if ((!observedFolders || observedFolders.has(record.fileID)) && !await IOUtils.exists(record.path)) {
+					missing.push({ ...record, id: Number(id) });
+				}
+			}
+			let changes = [];
+			let blocked = [];
+			if (missing.length) {
+				let directories = observedFolders ? [] : await this.listFilesRecursive(root, true);
+				let wanted = new Set(missing.map(entry => entry.fileID));
+				let locations = observedFolders || new Map();
+				for (let offset = 0; offset < directories.length && active(); offset += 128) {
+					let batch = await this.getWindowsFileIDsWithPython(directories.slice(offset, offset + 128));
+					for (let path of directories.slice(offset, offset + 128)) {
+						let id = batch.get(this.normalizePathForCompare(path))?.fileID;
+						if (wanted.has(id)) locations.set(id, locations.has(id) ? null : path);
+					}
+				}
+				let targets = missing.map(record => ({ ...record, target: locations.get(record.fileID) }))
+					.filter(record => record.target)
+					.sort((a, b) => this.normalizePathForCompare(a.target).split("/").length
+						- this.normalizePathForCompare(b.target).split("/").length);
+				for (let record of targets) {
+					if (!active()) return;
+					let current = snapshot.get(record.id);
+					if (!current) continue;
+					let oldPath = PathUtils.join(root, ...current.path);
+					if (this.pathsEqual(oldPath, record.target)) continue;
+					if (blocked.some(path => this.isPathInsideRoot(record.path, path.source)
+						|| this.isPathInsideRoot(record.target, path.target))) continue;
+					let conflict = [...snapshot].some(([id, entry]) =>
+						id !== record.id && this.pathsEqual(PathUtils.join(root, ...entry.path), record.target));
+					let newName = PathUtils.filename(record.target);
+					let parentPath = this.getParentPath(record.target);
+					if (conflict || this.sanitizePathSegment(newName) !== newName || this.isPathInsideRoot(parentPath, oldPath)
+						|| await IOUtils.exists(oldPath)) {
+						blocked.push({ source: record.path, target: record.target });
+						continue;
+					}
+					let segments = this.pathsEqual(parentPath, root)
+						? [] : parentPath.slice(root.replace(/[\\/]+$/, "").length).split(/[\\/]+/).filter(Boolean);
+					if (segments.some(segment => this.sanitizePathSegment(segment) !== segment)) {
+						blocked.push({ source: record.path, target: record.target });
+						continue;
+					}
+					let parentID = segments.length ? await this.ensureCollectionPath(null, segments) : null;
+					let collection = Zotero.Collections.get(record.id);
+					if (!collection || collection.deleted || (segments.length && !parentID)) continue;
+					snapshot = await this.buildCollectionPathSnapshotAsync();
+					for (let [id, entry] of snapshot) {
+						if (this.pathSegmentsStartWith(entry.path, current.path)) {
+							this._diskCollectionChanges.set(id, JSON.stringify([entry.path,
+								[...segments, newName, ...entry.path.slice(current.path.length)]]));
+						}
+					}
+					collection.name = newName;
+					collection.parentID = parentID || false;
+					await collection.saveTx();
+					let updated = await this.buildCollectionPathSnapshotAsync();
+					changes.push(...this.getCollectionPathChanges(snapshot, updated));
+					snapshot = updated;
+				}
+			}
+			await this.refreshWindowsCollectionFolderIndex(root);
+			let unresolved = [];
+			let repaired = 0;
+			for (let record of Object.values(this.getAttachmentFileIndex())) {
+				if (!active()) return;
+				let path = record.primaryPath || record.path;
+				if (observedFolders && !changes.some(change => this.isPathInsideRoot(path, PathUtils.join(root, ...change.oldPath)))) continue;
+				if (!record.fileID || !this.isPathInsideRoot(path, root) || await IOUtils.exists(path)
+					|| blocked.some(folder => this.isPathInsideRoot(path, folder.source))) continue;
+				unresolved.push({ record, path, candidate: await this.getRelocatedPathForCollectionPathChanges(path, changes) });
+			}
+			let fileMap;
+			for (let offset = 0; offset < unresolved.length && active(); offset += 128) {
+				let entries = unresolved.slice(offset, offset + 128);
+				let candidates = await this.getWindowsFileIDsWithPython(entries.map(entry => entry.candidate).filter(Boolean));
+				for (let { record, path, candidate } of entries) {
+					if (!active()) return;
+					try {
+						let id = candidates.get(this.normalizePathForCompare(candidate))?.fileID;
+						if (!this.fileIDsEqual(id, record.fileID)) {
+							fileMap ||= await this.buildFileIDMap(root);
+							candidate = this.findPathInFileIDMap(fileMap, record.fileID);
+						}
+						if (!candidate || !await IOUtils.exists(candidate)
+							|| blocked.some(folder => this.isPathInsideRoot(candidate, folder.target))) continue;
+						let attachment = await this.getIndexedAttachment(record);
+						if (!attachment?.isFileAttachment?.() || attachment.deleted
+							|| !this.pathsEqual(attachment.getFilePath(), path)) continue;
+						let result = await this.repairAttachmentLinkByFileID(attachment, { watchedPath: candidate, silent: true });
+						if (result.ok) repaired++;
+					}
+					catch (error) { Zotero.logError(error); }
+				}
+			}
+			if (active() && !observedFolders) await this.reconcileShortcutFiles(root);
+			if (active()) {
+				let seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+				if (!observedFolders || changes.length || blocked.length) {
+					let title = observedFolders ? "Windows 文件夹同步完成" : "启动检查完成";
+					let result = `更新 ${changes.length} 个分类路径，修复 ${repaired} 个附件链接，跳过 ${blocked.length} 个目录冲突。`;
+					if (!observedFolders && this._startupBindings) this.reportStartupCheck(result);
+					else this.showStatus(`${title}：${result}耗时 ${seconds} 秒。`, 8000);
+				}
+			}
+		},
+
+		queueStartupNotice(message) {
+			if (this._startupNoticeTimer) clearTimeout(this._startupNoticeTimer);
+			let attempt = () => {
+				this._startupNoticeTimer = null;
+				if (!this._started) return;
+				let win = Zotero.getMainWindow();
+				if (win && !win.closed && win.document?.readyState === "complete"
+					&& !win.document.hidden && win.windowState !== win.STATE_MINIMIZED
+					&& win.document.hasFocus() && this.showStatus(message, 8000, true)) return;
+				this._startupNoticeTimer = setTimeout(attempt, 1000);
+			};
+			this._startupNoticeTimer = setTimeout(attempt, 800);
+			Zotero.debug("ZotLink: " + message);
+		},
+
+		reportStartupCheck(result, complete = true) {
+			let stats = this._startupBindings;
+			if (!stats) return;
+			this._startupBindings = null;
+			let seconds = ((Date.now() - this._startupTime) / 1000).toFixed(1);
+			let summary = "清理失效索引 " + stats.cleaned + " 条，回收站暂停绑定 " + stats.trashed + " 条。";
+			if (stats.conflicts) summary += "重复绑定已暂停 " + stats.conflicts + " 条，请核对重复附件。";
+			this.queueStartupNotice((complete ? "启动检查完成。" : "启动检查部分完成。") + summary
+				+ result + "总耗时 " + seconds + " 秒。");
+		},
+
+		async pollWindowsWatch() {
+			if (!this._started || this._windowsWatchBusy) return;
+			this._windowsWatchBusy = true;
+			try {
+				let root = this.getAttachmentMoveRoot();
+				if (!root || !await IOUtils.exists(root)) {
+					this.reportStartupCheck("附件顶层路径未设置或不可用，已跳过路径检查。", false);
+					return;
+				}
+				let session = this._windowsWatchSession;
+				if (!session || session.root !== root) {
+					let dir = this.getTempTextPath("zotlink-watch").replace(/\.txt$/i, "");
+					await IOUtils.makeDirectory(dir);
+					session = { root, dir, lease: PathUtils.join(dir, "lease"), removed: new Map(), created: new Map() };
+					await IOUtils.writeUTF8(session.lease, "");
+					this._windowsWatchSession = session;
+					this.runWindowsWatch(session).catch(error => Zotero.logError(error));
+					return;
+				}
+				await IOUtils.writeUTF8(session.lease, "");
+				if (this._windowsReconcileBusy) return;
+				if (this._windowsReconcileRoot !== root || this._windowsFolderIndexDirty) {
+					let startup = this._windowsReconcileRoot !== root;
+					this._windowsReconcileRoot = root;
+					this._windowsFolderIndexDirty = false;
+					this._windowsReconcileBusy = true;
+					let task = startup ? this.reconcileWindowsPathsOnStartup(root) : this.refreshWindowsCollectionFolderIndex(root);
+					this._windowsReconcileTask = task.catch(error => {
+						Zotero.logError(error);
+						if (startup && this._started) {
+							if (this._startupBindings) this.reportStartupCheck("路径补查失败，请查看 Zotero 错误日志。", false);
+							else this.showStatus("路径补查失败，请查看 Zotero 错误日志。", 8000);
+						}
+					}).finally(() => {
+						if (startup) {
+							this._collectionStructureChangeQueue.finally(() => this._diskCollectionChanges.clear());
+						}
+						this._windowsReconcileBusy = false;
+						this._windowsReconcileTask = null;
+					});
+					return;
+				}
+				let events = [];
+				for (let file of (await IOUtils.getChildren(session.dir)).sort()) {
+					if (!/^\d{12}\.json$/.test(PathUtils.filename(file))) continue;
+					events.push(JSON.parse(await IOUtils.readUTF8(file)));
+					await IOUtils.remove(file);
+				}
+				await this.applyWindowsWatchEvents(session, events);
+				await this.checkWindowsFolderDeletes(session);
+				await this.checkWindowsPDFDeletes(session);
+			}
+			finally {
+				this._windowsWatchBusy = false;
+			}
+		},
+
+		async runWindowsWatch(session) {
+			let quote = value => "'" + this.escapePowerShellSingleQuotedString(value) + "'";
+			let script = [
+				`$dir = ${quote(session.dir)}`,
+				`$watch = [IO.FileSystemWatcher]::new(${quote(session.root)})`,
+				"$watch.IncludeSubdirectories = $true",
+				"$watch.NotifyFilter = [IO.NotifyFilters]::FileName -bor [IO.NotifyFilters]::DirectoryName",
+				"$watch.InternalBufferSize = 65536",
+				"$lease = Join-Path $dir 'lease'",
+				"$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+				"$seq = 0",
+				"try {",
+				"  foreach ($name in @('Renamed', 'Created', 'Deleted', 'Error')) { Register-ObjectEvent $watch $name -SourceIdentifier $name | Out-Null }",
+				"  $watch.EnableRaisingEvents = $true",
+				"  while ((Test-Path -LiteralPath $lease) -and ([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($lease)).TotalSeconds -lt 60) {",
+				"    $event = Wait-Event -Timeout 1",
+				"    if (!$event) { continue }",
+				"    $data = $event.SourceEventArgs",
+				"    Remove-Event -EventIdentifier $event.EventIdentifier",
+				"    if ($event.SourceIdentifier -eq 'Error') { throw $data.GetException() }",
+				"    $seq++",
+				"    $file = Join-Path $dir ('{0:D12}.json' -f $seq)",
+				"    $json = @{ sid = $sid; kind = $event.SourceIdentifier; path = $data.FullPath; oldPath = $data.OldFullPath } | ConvertTo-Json -Compress",
+				"    [IO.File]::WriteAllText($file + '.tmp', $json, [Text.UTF8Encoding]::new($false))",
+				"    [IO.File]::Move($file + '.tmp', $file)",
+				"  }",
+				"} finally { $watch.Dispose() }"
+			].join("\r\n");
+			try {
+				await this.runHiddenPowerShellToOutput(script, this.getTempTextPath("zotlink-watch-error"));
+			}
+			finally {
+				if (this._windowsWatchSession === session) this._windowsWatchSession = null;
+				for (let file of await IOUtils.getChildren(session.dir)) await IOUtils.remove(file);
+				await IOUtils.remove(session.dir);
+			}
+		},
+
+
+		async findRecycledFolder(session, record) {
+			if (!/^[A-Z]:\\/i.test(record.path) || !/^S-1-\d+(?:-\d+)+$/i.test(session.sid || "")) return "";
+			let bin = PathUtils.join(record.path.slice(0, 3), "$Recycle.Bin", session.sid);
+			let paths = (await IOUtils.getChildren(bin).catch(() => []))
+				.filter(path => /^\$R/i.test(PathUtils.filename(path)));
+			let folder = await this.findFolderByIdentity(paths, record.fileID);
+			if (!folder) return "";
+			// A stale folder index may refer to an earlier deletion at the same path.
+			let info = PathUtils.join(bin, "$I" + PathUtils.filename(folder).slice(2));
+			let stamp = (await IOUtils.stat(info).catch(() => null))?.lastModified;
+			return Math.abs(stamp - record.time) < 120000 ? folder : "";
+		},
+
+		async findFolderByIdentity(paths, fileID) {
+			for (let offset = 0; offset < paths.length; offset += 128) {
+				let batch = paths.slice(offset, offset + 128);
+				let ids = await this.getWindowsFileIDsWithPython(batch);
+				for (let path of batch) {
+					let id = ids.get(this.normalizePathForCompare(path))?.fileID;
+					if (id && this.fileIDsEqual(id, fileID) && (await IOUtils.stat(path)).type === "directory") return path;
+				}
+			}
+			return "";
+		},
+
+		async checkWindowsFolderDeletes(session) {
+			if (!session.pendingDeletes?.size) return;
+			if (!this.getBoolPref("syncWindowsFolderDeletes", false)) {
+				session.pendingDeletes.clear();
+				return;
+			}
+			let { root } = session;
+			for (let [id, record] of session.pendingDeletes) {
+				if (Date.now() - record.time < 4000) continue;
+				session.pendingDeletes.delete(id);
+				try {
+					let saved = this.getWindowsCollectionFolderIndex(root)[id];
+					if (!saved || saved.fileID !== record.fileID || !this.pathsEqual(saved.path, record.path)
+						|| !this.isPathInsideRoot(record.path, root) || this.pathsEqual(record.path, root)
+						|| await IOUtils.exists(record.path) || !await IOUtils.exists(this.getParentPath(record.path))) continue;
+					let recycled = await this.findRecycledFolder(session, record);
+					if (!recycled) {
+						// A cut/paste may span polls or arrive without a matching Created event.
+						let target = await this.findFolderByIdentity(await this.listFilesRecursive(root, true), record.fileID);
+						if (target) {
+							try {
+								await this.reconcileWindowsPathsOnStartup(root, new Map([[record.fileID, target]]));
+							} finally {
+								await this._collectionStructureChangeQueue;
+								this._diskCollectionChanges.clear();
+							}
+							continue;
+						}
+					}
+					await this.trashWindowsFolderCollection(session, id, record, recycled);
+				} catch (error) {
+					Zotero.logError(error);
+					this.showStatus("分类删除同步未完成，请检查分类和附件：" + record.path + "（" + error.message + "）", 8500);
+				}
+			}
+		},
+
+		async trashWindowsFolderCollection(session, id, record, recycled) {
+			let { root } = session;
+			let active = () => this._started && session === this._windowsWatchSession
+				&& this.pathsEqual(root, this.getAttachmentMoveRoot()) && this.getBoolPref("syncWindowsFolderDeletes", false);
+			let snapshot = await this.buildCollectionPathSnapshotAsync();
+			let pathFor = entry => PathUtils.join(root, ...entry.path);
+			let matches = [...snapshot].filter(([, entry]) => this.pathsEqual(pathFor(entry), record.path));
+			if (!active() || matches.length !== 1 || matches[0][0] !== id) return;
+			let subtree = new Set([id]);
+			for (let [cid, entry] of snapshot) {
+				let parent = entry.parentID;
+				while (parent && parent !== id) parent = snapshot.get(parent)?.parentID;
+				if (parent === id) subtree.add(cid);
+			}
+			let collection = Zotero.Collections.get(id);
+			if (!collection || collection.deleted || collection.libraryID !== Zotero.Libraries.userLibraryID) return;
+			let members = new Map();
+			for (let cid of subtree) {
+				for (let item of Zotero.Collections.get(cid).getChildItems()) {
+					if (!item.deleted && !item.parentItemID) members.set(item.id, item);
+				}
+			}
+			let exclusive = [], shared = [], recover = [], missing = [];
+			let index = this.getAttachmentFileIndex();
+			for (let item of members.values()) {
+				let before = item.getCollections();
+				if (!before.some(cid => subtree.has(cid))) throw new Error("分类归属正在变化");
+				if (before.some(cid => !snapshot.has(cid) && !Zotero.Collections.get(cid)?.deleted))
+					throw new Error("无法确认其他分类归属");
+				let keep = before.filter(cid => !subtree.has(cid) && snapshot.has(cid));
+				if (!keep.length) {
+					exclusive.push(item.id);
+					continue;
+				}
+				shared.push({ item, keep, before });
+				let attachments = item.isRegularItem() ? await Zotero.Items.getAsync(item.getAttachments()) : [item];
+				for (let a of attachments) {
+					if (!a?.isFileAttachment?.() || a.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_FILE
+						|| this.isBindingPaused(a)) continue;
+					let old = a.getFilePath();
+					if (!old || !this.isPathInsideRoot(old, record.path)) continue;
+					let fileID = index[a.key]?.fileID;
+					let relative = old.slice(record.path.length).split(/[\\/]+/).filter(Boolean);
+					let source = recycled && relative.length && !relative.includes("..") && PathUtils.join(recycled, ...relative);
+					let target = keep.map(cid => PathUtils.join(pathFor(snapshot.get(cid)), PathUtils.filename(old)))
+						.find(path => this.isPathInsideRoot(path, root) && !this.isPathInsideRoot(path, record.path));
+					if (!target || !source || !fileID || !await this.getExistingPathWithFileID(source, fileID)
+						|| await IOUtils.exists(target)) {
+						missing.push(PathUtils.filename(old));
+						continue;
+					}
+					recover.push({ a, old, source, target, fileID, keep });
+				}
+			}
+			if (!active() || await IOUtils.exists(record.path)) return;
+			if (!recycled && !this.confirmPreferenceAction("ZotLink — 确认文件夹删除",
+				"无法确认文件夹已进入 Windows 回收站，也可能已移出顶层目录。\n" + record.path
+				+ "\n确认将 " + subtree.size + " 个分类和 " + exclusive.length + " 个独属条目移入 Zotero 回收站？"
+				+ "\n保留 " + shared.length + " 个多分类条目。若是移动操作，请取消。")) return;
+			let moved = [];
+			try {
+				for (let plan of recover) {
+					let { source, target, fileID, a, old } = plan;
+					if (!active() || !this.pathsEqual(a.getFilePath(), old) || !await this.getExistingPathWithFileID(source, fileID))
+						throw new Error("主文件状态已变化");
+					await IOUtils.makeDirectory(this.getParentPath(target), { ignoreExisting: true });
+					await IOUtils.move(source, target, { noOverwrite: true });
+					moved.push(plan);
+				}
+				await Zotero.DB.executeTransaction(async () => {
+					if (!active() || collection.deleted || await IOUtils.exists(record.path) || !await IOUtils.exists(root)
+						|| !this.pathsEqual(PathUtils.join(root, ...this.getCollectionPathByID(id)), record.path))
+						throw new Error("目录状态已变化");
+					let current = await this.buildCollectionPathSnapshotAsync();
+					if (recycled && !await this.getExistingPathWithFileID(recycled, record.fileID))
+						throw new Error("回收站内的文件夹已变化");
+					for (let cid of subtree) {
+						if (Zotero.Collections.get(cid).getChildItems().some(item => !item.deleted && !item.parentItemID && !members.has(item.id)))
+							throw new Error("分类成员已变化");
+					}
+					let currentIDs = [...current].filter(([, e]) => this.isPathInsideRoot(pathFor(e), record.path)).map(([cid]) => cid);
+					if (currentIDs.length !== subtree.size || currentIDs.some(cid => !subtree.has(cid))) throw new Error("子分类已变化");
+					for (let item of members.values()) {
+						let now = item.getCollections();
+						if (item.deleted || !now.some(cid => subtree.has(cid)) || (exclusive.includes(item.id)
+							&& now.some(cid => !subtree.has(cid) && current.has(cid)))) throw new Error("条目归属已变化");
+					}
+					for (let { a, target } of moved) {
+						a.attachmentPath = target;
+						a.setField("title", PathUtils.filename(target));
+						await a.save();
+					}
+					for (let { item, keep, before } of shared) {
+						if (item.getCollections().join() !== before.join() || keep.some(cid => !current.has(cid) || !this.pathsEqual(pathFor(current.get(cid)), pathFor(snapshot.get(cid))))) throw new Error("分类归属已变化");
+						item.setCollections(keep);
+						await item.save();
+					}
+					if (exclusive.length) await Zotero.Items.trash(exclusive);
+					collection.deleted = true;
+					await collection.save({ deleteItems: false });
+				});
+			} catch (error) {
+				for (let { target, source, fileID } of moved.reverse()) {
+					if (await this.getExistingPathWithFileID(target, fileID))
+						await IOUtils.move(target, source, { noOverwrite: true });
+				}
+				throw error;
+			}
+			for (let { a, target, fileID, keep } of moved) {
+				await this.recordAttachmentFileID(a, target, fileID);
+				if (a.parentItem) await this.syncAttachmentMirrors(a, { collectionIDs: keep });
+			}
+			this._windowsFolderIndexDirty = true;
+			this.showStatus("已移入 Zotero 回收站：" + subtree.size + " 个分类、" + exclusive.length
+				+ " 个独属条目。保留 " + shared.length + " 个多分类条目，找回 " + moved.length + " 个主文件。"
+				+ (missing.length ? "请手动恢复或重新链接 " + missing.length + " 个文件：" + missing.slice(0, 3).join("、") : ""), 8500);
+		},
+
+		async findRecycledPDF(event, bins) {
+			let { path, sid, time, fileID } = event;
+			if (!/^[a-z]:\\/i.test(path) || !/^S-1-\d+(?:-\d+)+$/i.test(sid || "")) return "";
+			let bin = PathUtils.join(path.slice(0, 3), "$Recycle.Bin", sid);
+			if (!bins.has(bin)) {
+				let paths = (await IOUtils.getChildren(bin).catch(() => []))
+					.filter(p => /^\$R.*\.pdf$/i.test(PathUtils.filename(p)));
+				let ids = await this.getWindowsFileIDsWithPython(paths);
+				bins.set(bin, paths.map(p => [p, ids.get(this.normalizePathForCompare(p))?.fileID]));
+			}
+			for (let [candidate, id] of bins.get(bin)) {
+				if (!id || !this.fileIDsEqual(id, fileID)) continue;
+				// Check the companion $I record as well as the $R file identity.
+				let info = PathUtils.join(bin, "$I" + PathUtils.filename(candidate).slice(2));
+				let bytes = await IOUtils.read(info, { maxBytes: 65536 }).catch(() => null);
+				if (!bytes || bytes.length < 30) continue;
+				let view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+				let version = view.getUint32(0, true);
+				if (version !== 1 && version !== 2) continue;
+				let deleted = Number(view.getBigUint64(16, true) / 10000n) - 11644473600000;
+				if (Math.abs(deleted - time) > 120000) continue;
+				let original = new TextDecoder("utf-16le").decode(bytes.subarray(version === 2 ? 28 : 24)).split("\0")[0];
+				if (this.pathsEqual(original, path)) return candidate;
+			}
+			return "";
+		},
+
+		async checkWindowsPDFDeletes(session) {
+			let pending = session.pendingPDFDeletes;
+			if (!pending?.size) return;
+			if (!this.getBoolPref("syncWindowsPDFDeletes", false)) return pending.clear();
+			let bins = new Map();
+			let fileMap;
+			for (let [key, event] of pending) {
+				if (Date.now() - event.time < 4000) continue;
+				pending.delete(key);
+				try {
+					if (!await this.pdfDeleteStillCurrent(session, event)) continue;
+					let a = await Zotero.Items.getAsync(event.itemID);
+					if (!a?.isFileAttachment?.() || a.key !== key || this.isBindingPaused(a)
+						|| a.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_FILE
+						|| a.libraryID !== Zotero.Libraries.userLibraryID || !this.pathsEqual(a.getFilePath(), event.path)) continue;
+					let source = await this.findRecycledPDF(event, bins);
+					if (!source) {
+						fileMap ||= await this.buildFileIDMap(session.root);
+						let moved = this.findPathInFileIDMap(fileMap, event.fileID);
+						if (moved) {
+							if (await this.pdfDeleteStillCurrent(session, event))
+								await this.repairAttachmentLinkByFileID(a, { watchedPath: moved, silent: true });
+							continue;
+						}
+					}
+					await this.syncDeletedPDF(session, event, a, source);
+				} catch (error) {
+					Zotero.logError(error);
+					this.showStatus("PDF 删除同步未完成：" + PathUtils.filename(event.path) + "。" + error.message, 8000);
+				}
+			}
+		},
+
+		async pdfDeleteStillCurrent(session, event) {
+			let record = this._attachmentIndex?.[event.key];
+			return this._started && session === this._windowsWatchSession && this.getBoolPref("syncWindowsPDFDeletes", false)
+				&& this.pathsEqual(session.root, this.getAttachmentMoveRoot()) && this.isPathInsideRoot(event.path, session.root)
+				&& record && !record.bindingPaused && record.fileID === event.fileID && record.itemID === event.itemID
+				&& this.pathsEqual(record.primaryPath || record.path, event.path)
+				&& await IOUtils.exists(this.getParentPath(event.path)) && !await IOUtils.exists(event.path);
+		},
+
+		async syncDeletedPDF(session, event, a, source) {
+			let parent = a.parentItem;
+			let owner = parent || a;
+			let main = !parent || await this.isPrimaryPDFAttachment(a);
+			let before = owner.getCollections();
+			if (before.some(id => !Zotero.Collections.get(id))) throw new Error("无法核实分类归属，已保留条目。");
+			let active = before.filter(id => !Zotero.Collections.get(id).deleted);
+			let name = PathUtils.filename(event.path);
+			let current = async () => !this.isBindingPaused(a) && (a.parentItem || a).id === owner.id
+				&& this.pathsEqual(a.getFilePath(), event.path) && owner.getCollections().join() === before.join()
+				&& await this.pdfDeleteStillCurrent(session, event);
+			if (!await current()) return;
+			if (!main || active.length < 2) {
+				let item = main ? owner : a;
+				let label = item === a ? "附件" : "条目及其附件";
+				if (!source && !this.confirmPreferenceAction("ZotLink — 确认 PDF 删除",
+					name + " 未在原位置或 Windows 回收站中核实，可能已移出顶层目录。\n确认将对应" + label + "移入 Zotero 回收站？若为移动，请取消。")) return;
+				if (!await current() || (source && !await this.getExistingPathWithFileID(source, event.fileID))) return;
+				await Zotero.Items.trashTx([item.id]);
+				await this._bindingCheck;
+				this.showStatus("已将" + label + "移入 Zotero 回收站：" + name, 5000);
+				return;
+			}
+			if (!source) throw new Error("未找到可换位的主文件，已保留条目及分类，请找回 PDF。");
+			let destination = id => PathUtils.join(session.root, ...this.getCollectionPathByID(id), name);
+			let from = active.filter(id => this.pathsEqual(destination(id), event.path));
+			if (from.length !== 1) throw new Error("无法唯一确定主分类，已保留原归属。");
+			let keep = active.filter(id => id !== from[0]);
+			let targetID;
+			for (let id of keep) {
+				let path = destination(id);
+				if (this.isPathInsideRoot(path, session.root) && !await IOUtils.exists(path)
+					&& await IOUtils.exists(this.getParentPath(path))) {
+					targetID = id;
+					break;
+				}
+			}
+			if (!targetID) throw new Error("剩余目录不存在或有同名文件，未覆盖文件。");
+			let target = destination(targetID);
+			let shortcut = this.getShortcutPathForTargetPath(target);
+			if (await IOUtils.exists(shortcut) && !(event.shortcutPaths || []).some(p => this.pathsEqual(p, shortcut))
+				&& !this.pathsEqual(await this.getShortcutTargetPath(shortcut), event.path))
+				throw new Error("目标位置存在其他快捷方式，已保留原归属。");
+			if (!await current() || !await this.getExistingPathWithFileID(source, event.fileID)) return;
+			await IOUtils.move(source, target, { noOverwrite: true });
+			try {
+				await Zotero.DB.executeTransaction(async () => {
+					if (!await current() || active.some(id => !Zotero.Collections.get(id) || Zotero.Collections.get(id).deleted)
+						|| !this.pathsEqual(destination(from[0]), event.path)
+						|| !this.pathsEqual(destination(targetID), target)) throw new Error("分类或附件状态已变化");
+					a.attachmentPath = target;
+					a.setField("title", name);
+					if (!parent) a.setCollections(keep);
+					await a.save();
+					if (parent) {
+						parent.setCollections(keep);
+						await parent.save();
+					}
+				});
+			} catch (error) {
+				if (await this.getExistingPathWithFileID(target, event.fileID))
+					await IOUtils.move(target, source, { noOverwrite: true });
+				throw error;
+			}
+			await this.recordAttachmentFileID(a, target, event.fileID);
+			if (parent) await this.syncAttachmentMirrors(a, { collectionIDs: keep, preferredCollectionID: targetID });
+			this.showStatus("已从回收站找回主 PDF，移除原分类归属并换位至 " + this.getParentPath(target), 6500);
+		},
+
+		async applyWindowsWatchEvents(session, events) {
+			if (!events.length) return;
+			let { root, removed, created } = session;
+			if (events.some(e => /\.lnk$/i.test(e.path) && e.kind !== "Deleted"))
+				await this.reconcileShortcutFiles(root, events);
+			if (this.getBoolPref("syncWindowsFolderDeletes", false)) {
+				session.pendingDeletes ||= new Map();
+				let folders = Object.entries(this.getWindowsCollectionFolderIndex(root));
+				for (let { kind, path, sid } of events) {
+					if (kind !== "Deleted") continue;
+					session.sid = sid;
+					for (let [id, folder] of folders) {
+						if (folder.fileID && this.pathsEqual(folder.path, path))
+							session.pendingDeletes.set(Number(id), { ...folder, time: Date.now() });
+					}
+				}
+			}
+			let records = Object.values(this.getAttachmentFileIndex());
+			let byPath = new Map(records.filter(record => record.fileID).map(record =>
+				[this.normalizePathForCompare(record.primaryPath || record.path), record]));
+			if (this.getBoolPref("syncWindowsPDFDeletes", false)) {
+				session.pendingPDFDeletes ||= new Map();
+				for (let { kind, path, sid } of events) {
+					if (kind !== "Deleted" || !/\.pdf$/i.test(path)) continue;
+					let entry = byPath.get(this.normalizePathForCompare(path));
+					if (entry?.key && entry.itemID && this.isPathInsideRoot(path, root))
+						session.pendingPDFDeletes.set(entry.key, { ...entry, path, sid, time: Date.now() });
+				}
+			}
+			let foldersByPath = new Map(Object.values(this.getWindowsCollectionFolderIndex(root))
+				.filter(record => record.fileID).map(record => [this.normalizePathForCompare(record.path), record]));
+			for (let [path, time] of removed) if (Date.now() - time > 15000) removed.delete(path);
+			for (let [path, time] of created) if (Date.now() - time > 15000) created.delete(path);
+			// Windows can report a cross-directory move as separate creation and deletion events.
+			for (let { kind, path } of events) {
+				if (kind === "Deleted" && (byPath.has(this.normalizePathForCompare(path)) || foldersByPath.has(this.normalizePathForCompare(path)))) {
+					removed.set(this.normalizePathForCompare(path), Date.now());
+				}
+				if (kind === "Created" && this.isPathInsideRoot(path, root)) created.set(path, Date.now());
+			}
+			let candidates = events.filter(event => event.kind === "Renamed");
+			if (removed.size) candidates.push(...[...created.keys()].map(path => ({ kind: "Created", path })));
+			let observedFolders = new Map();
+			let removedFolders = [...removed.keys()].map(key => foldersByPath.get(key)).filter(Boolean);
+			for (let { kind, path, oldPath } of candidates) {
+				if (!this.isPathInsideRoot(path, root)) continue;
+				let source = foldersByPath.get(this.normalizePathForCompare(oldPath));
+				let possible = source ? [source] : removedFolders;
+				if (!possible.length || (await IOUtils.stat(path).catch(() => null))?.type !== "directory") continue;
+				if (kind === "Renamed" && this.pathsEqual(this.getParentPath(oldPath), this.getParentPath(path))) continue;
+				let { fileID } = await this.getWindowsFileIDQuiet(path);
+				if (fileID && possible.some(record => record.fileID === fileID)) observedFolders.set(fileID, path);
+			}
+			if (observedFolders.size) {
+				try {
+					await this.reconcileWindowsPathsOnStartup(root, observedFolders);
+				}
+				finally {
+					await this._collectionStructureChangeQueue;
+					this._diskCollectionChanges.clear();
+				}
+			}
+			for (let { kind, path, oldPath } of candidates) {
+				if (!this._started || root !== this.getAttachmentMoveRoot()) return;
+				if (kind === "Deleted" || !this.isPathInsideRoot(path, root)) continue;
+				try {
+					if (!await IOUtils.exists(path)) continue;
+					let type = (await IOUtils.stat(path)).type;
+					if (type === "directory") {
+						if (kind === "Renamed" && this.isPathInsideRoot(oldPath, root)) {
+							await this.renameCollectionFromWindowsFolder(root, oldPath, path);
+						}
+						continue;
+					}
+					let record = byPath.get(this.normalizePathForCompare(oldPath));
+					if (!record && !removed.size) continue;
+					if (type !== "regular") continue;
+					let { fileID } = await this.getWindowsFileIDQuiet(path);
+					if (kind === "Created") created.delete(path);
+					if (!record) {
+						record = [...removed.keys()].map(key => byPath.get(key))
+							.find(entry => entry && this.fileIDsEqual(entry.fileID, fileID));
+					}
+					if (!record || !this.fileIDsEqual(record.fileID, fileID)) continue;
+					let source = record.primaryPath || record.path;
+					if (await IOUtils.exists(source)) continue;
+					let attachment = await Zotero.Items.getAsync(record.itemID);
+					if (!attachment?.isFileAttachment?.() || attachment.deleted || !this.pathsEqual(attachment.getFilePath(), source)) continue;
+					let result = await this.repairAttachmentLinkByFileID(attachment, { watchedPath: path, silent: true });
+					if (result.ok) {
+						removed.delete(this.normalizePathForCompare(source));
+						let renamedPDF = /\.pdf$/i.test(path)
+							&& this.pathsEqual(this.getParentPath(source), this.getParentPath(path));
+						if (!renamedPDF) {
+							this.showStatus("已同步 Windows 附件移动及分类。", 4500);
+						}
+					}
+				}
+				catch (error) { Zotero.logError(error); }
+			}
+		},
+
+		async renameCollectionFromWindowsFolder(root, oldPath, path) {
+			if (!this.pathsEqual(this.getParentPath(oldPath), this.getParentPath(path))) return;
+			let snapshot = await this.buildCollectionPathSnapshotAsync();
+			let matches = [...snapshot].filter(([, record]) => this.pathsEqual(PathUtils.join(root, ...record.path), oldPath));
+			if (matches.length !== 1) return;
+			let [id] = matches[0];
+			let name = PathUtils.filename(path);
+			if (this.sanitizePathSegment(name) !== name) return;
+			let conflict = [...snapshot].some(([otherID, record]) =>
+				otherID !== id && this.pathsEqual(PathUtils.join(root, ...record.path), path));
+			if (conflict) return;
+			let collection = Zotero.Collections.get(id);
+			if (!collection || collection.deleted || collection.name === name) return;
+			collection.name = name;
+			await collection.saveTx();
+		},
+
+		async locateWindowsPDF(pdfPath) {
+			let libraryID = Zotero.Libraries.userLibraryID;
+			let rows = await Zotero.DB.queryAsync(
+				"SELECT A.itemID AS attachmentID, A.path AS storedPath, I.key AS attachmentKey FROM itemAttachments A JOIN items I ON I.itemID=A.itemID LEFT JOIN deletedItems D ON D.itemID=A.itemID LEFT JOIN deletedItems P ON P.itemID=A.parentItemID WHERE I.libraryID=? AND A.linkMode=? AND D.itemID IS NULL AND P.itemID IS NULL",
+				[libraryID, Zotero.Attachments.LINK_MODE_LINKED_FILE]);
+			let leaf = PathUtils.filename(pdfPath).toLowerCase();
+			let matches = new Set();
+			for (let row of rows) {
+				if (!row.storedPath?.toLowerCase().endsWith(leaf)) continue;
+				let a = await Zotero.Items.getAsync(row.attachmentID);
+				if (!a || a.key !== row.attachmentKey || this.isBindingPaused(a)) continue;
+				if (this.pathsEqual(a.getFilePath(), pdfPath)) matches.add(a.parentItemID || a.id);
+			}
+			if (!matches.size) {
+				let message = "未找到与此 PDF 完整路径一致的 Zotero 链接附件。";
+				let identifier = await this.extractIdentifierFromPDFMetadata(pdfPath);
+				if (identifier?.value) {
+					let values = await this.getLibraryIdentifierItemMap(identifier.type, true);
+					let related = new Set();
+					for (let key of this.normalizeIdentifierValues(identifier))
+						for (let id of values.get(key) || []) related.add(id);
+					let locations = [];
+					for (let id of related) {
+						let item = await Zotero.Items.getAsync(id);
+						if (!item || item.deleted || item.libraryID !== libraryID) continue;
+						let folders = item.getCollections().filter(cid => !Zotero.Collections.get(cid)?.deleted)
+							.map(cid => this.getCollectionPathByID(cid).join(" / ")).filter(Boolean);
+						let files = [];
+						for (let aid of item.getAttachments()) {
+							let attachment = await Zotero.Items.getAsync(aid);
+							if (!attachment?.isFileAttachment?.() || attachment.deleted) continue;
+							let path = attachment.getFilePath();
+							if (path && /\.pdf$/i.test(path)) files.push(path);
+						}
+						locations.push([item.getField("title"), "分类：" + (folders.join("、") || "我的文库（未分类）"),
+							"已登记 PDF：" + (files.join("\n") || "无")].join("\n"));
+					}
+					if (locations.length) message += "\n已有相同 " + identifier.type.toUpperCase() + " 的文献：" + identifier.value
+						+ "\n\n" + locations.join("\n\n");
+				}
+				throw new Error(message);
+			}
+			if (matches.size > 1) throw new Error("找到多个匹配条目，请在 Zotero 中核对。");
+			let [itemID] = matches;
+			let item = await Zotero.Items.getAsync(itemID);
+			if (!item || item.deleted || item.libraryID !== libraryID) throw new Error("该条目已不可用。");
+			let collectionID = item.getCollections().find(id => {
+				let parts = this.getCollectionPathByID(id);
+				return parts.length && !Zotero.Collections.get(id)?.deleted &&
+					this.pathsEqual(PathUtils.join(this.getAttachmentMoveRoot(), ...parts), PathUtils.parent(pdfPath));
+			});
+			return { itemID, collectionID };
+		},
+
+		snapshotWindowsTree() {
+			let tree = Zotero.getMainWindow?.()?.ZoteroPane?.collectionsView;
+			if (!tree?.getRow || !tree.isContainerOpen || !tree.toggleOpenState || !Number.isInteger(tree.rowCount)) return null;
+			let open = new Set();
+			for (let i = 0; i < tree.rowCount; i++) {
+				let id = tree.getRow(i)?.id;
+				if (/^C\d+$/.test(id) && tree.isContainerOpen(i)) open.add(id);
+			}
+			return { tree, open };
+		},
+
+		async restoreWindowsTree(snapshot, collectionID) {
+			if (!snapshot || !collectionID) return;
+			let { tree, open } = snapshot;
+			if (Zotero.getMainWindow()?.ZoteroPane?.collectionsView !== tree) return;
+			let target = "C" + collectionID;
+			let row = tree.getRowIndexByID(target);
+			if (!Number.isInteger(row) || row < 0 || tree.getRow(row)?.id !== target) return;
+			let keep = new Set(open);
+			for (let i = tree.getParentIndex(row); i >= 0 && i < row; i = tree.getParentIndex(i)) {
+				keep.add(tree.getRow(i).id);
+				row = i;
+			}
+			// Closing a branch removes its descendants from the visible rows.
+			for (let i = 0; i < tree.rowCount; i++) {
+				let id = tree.getRow(i)?.id;
+				if (/^C\d+$/.test(id) && !keep.has(id) && tree.isContainerOpen(i))
+					await tree.toggleOpenState(i);
+			}
+		},
+
+		async focusWindowsItem(itemID, collectionID) {
+			let win = Zotero.getMainWindow();
+			let pane = win?.ZoteroPane;
+			if (!pane?.collectionsView) throw new Error("Zotero 主窗口尚未就绪。");
+			if (win.windowState === win.STATE_MINIMIZED) win.restore();
+			win.focus();
+			let library = "L" + Zotero.Libraries.userLibraryID;
+			let view = collectionID ? "C" + collectionID : library;
+			if (await pane.collectionsView.selectByID(view) === false && !itemID)
+				throw new Error("无法选中对应分类，请检查左侧分类筛选。");
+			if (!itemID) return;
+			for (let inLibraryRoot of collectionID ? [false, true] : [true]) {
+				await pane.selectItem(itemID, { inLibraryRoot });
+				if (pane.getSelectedItems(true).includes(itemID)) {
+					win.focus();
+					return;
+				}
+			}
+			throw new Error("未能高亮条目，请检查 Zotero 的搜索或筛选条件。");
+		},
+
 		async processWindowsFolderRequests() {
-			if (this._windowsFolderBusy) return;
-			this._windowsFolderBusy = true;
+			// Poll independently of the serial worker, including while a translator is pending.
+			if (this._windowsPolling) return;
+			this._windowsPolling = true;
+			let files;
 			try {
 				let dir = this.getWindowsFolderMenuDirectory();
 				if (!(await IOUtils.exists(dir))) return;
-				for (let file of await IOUtils.getChildren(dir)) {
+				files = await IOUtils.getChildren(dir);
+				let present = new Set(files);
+				for (let file of this._windowsQueue.keys()) {
+					if (!present.has(file)) this._windowsQueue.delete(file);
+				}
+				for (let file of files) {
+					if (!/^[a-f0-9]{32}\.request\.json$/i.test(PathUtils.filename(file))) continue;
+					let status = file.replace(/\.request\.json$/i, ".status.json");
+					let response = file.replace(/\.request\.json$/i, ".response.json");
+					if (present.has(response)) continue;
+					let entry = this._windowsQueue.get(file);
+					if (!entry) {
+						let request, error;
+						try {
+							request = JSON.parse(this.decodeTextBytes(await IOUtils.read(file)).replace(/^\uFEFF/, ""));
+							if (present.has(status) || !Number.isFinite(request.createdAt)
+								|| Math.abs(Date.now() - request.createdAt) > 60000)
+								throw new Error("请求已过期或上次处理已中断，请先核对文库。");
+						} catch (e) { error = e; }
+						entry = { request, error, status, response, phase: "queued" };
+						this._windowsQueue.set(file, entry);
+					}
+					if (!entry.error && entry.phase === "queued" && (!entry.pulse || Date.now() - entry.pulse >= 5000)) {
+						await this.writeWindowsReceipt(status, { phase: "queued", time: Date.now() });
+						entry.pulse = Date.now();
+					}
+				}
+			} finally { this._windowsPolling = false; }
+			if (this._windowsFolderBusy) return;
+			this._windowsFolderBusy = true;
+			try {
+				let queue = [...this._windowsQueue.keys()].sort((a, b) =>
+					(this._windowsQueue.get(a).request?.createdAt || 0) - (this._windowsQueue.get(b).request?.createdAt || 0));
+				for (let file of [...queue, ...files.filter(f => /\.pdf-result\.json$/i.test(f))]) {
 					if (/^[a-f0-9]{32}\.pdf-result\.json$/i.test(PathUtils.filename(file))) {
 						try {
 							let result = JSON.parse(this.decodeTextBytes(await IOUtils.read(file)));
@@ -8843,13 +10421,19 @@ finally:
 						continue;
 					}
 					if (!/^[a-f0-9]{32}\.request\.json$/i.test(PathUtils.filename(file))) continue;
+					let entry = this._windowsQueue.get(file);
+					if (!entry || entry.phase !== "queued" || !(await IOUtils.exists(file))) continue;
+					let { request, status, response } = entry;
 					let result;
 					try {
-						let request = JSON.parse(this.decodeTextBytes(await IOUtils.read(file)).replace(/^\uFEFF/, ""));
-						if (!Number.isFinite(request.createdAt) || Math.abs(Date.now() - request.createdAt) > 60000) {
-							throw new Error("请求已过期，请重新点击文件夹右键菜单。");
-						}
-						let folder = PathUtils.normalize(String(request.path || ""));
+						if (entry.error) throw entry.error;
+						entry.phase = "running";
+						await this.writeWindowsReceipt(status, { phase: "running", time: Date.now() });
+						if (!(await IOUtils.exists(file))) continue;
+						let locating = request.action === "locate-pdf";
+						let pdfPath = locating || request.action === "import-pdf" ? PathUtils.normalize(String(request.path || "")) : null;
+						if (pdfPath && (!/\.pdf$/i.test(pdfPath) || (await IOUtils.stat(pdfPath)).type !== "regular")) throw new Error("请选择有效的 PDF 文件。");
+						let folder = pdfPath ? PathUtils.parent(pdfPath) : PathUtils.normalize(String(request.path || ""));
 						let root = this.getAttachmentMoveRoot();
 						if (!root || !this.isPathInsideRoot(folder, root)) {
 							throw new Error("该文件夹不在 ZotLink 设置的附件顶层目录内，请检查路径或顶层目录设置。");
@@ -8857,24 +10441,97 @@ finally:
 						if ((await IOUtils.stat(folder)).type !== "directory") throw new Error("所选路径不是文件夹。");
 						let rootPath = PathUtils.normalize(root).replace(/[\\/]+$/, "");
 						let segments = folder.slice(rootPath.length).split(/[\\/]+/).filter(Boolean);
-						let id = segments.length ? await this.ensureCollectionPath(null, segments) : null;
-						let win = Zotero.getMainWindow();
-						if (!win?.ZoteroPane?.collectionsView) throw new Error("Zotero 主窗口尚未就绪，请稍后重试。");
-						let selected = await win.ZoteroPane.collectionsView.selectByID(id ? `C${id}` : `L${Zotero.Libraries.userLibraryID}`);
-						if (selected === false) throw new Error("无法选中对应分类，请检查左侧分类筛选并重试。");
-						win.focus();
-						this.showStatus("已定位到对应的 Zotero 分类。", 2500);
+						let match = locating ? await this.locateWindowsPDF(pdfPath) : null;
+						let snapshot = request.action === "import-pdf" ? null : this.snapshotWindowsTree();
+						let id = locating ? match.collectionID : segments.length ? await this.ensureCollectionPath(null, segments) : null;
+						let itemID = locating ? match.itemID : pdfPath ? await this.importWindowsPDF(pdfPath, id) : null;
+						try {
+							if (pdfPath && !itemID) throw new Error("未取得条目编号。");
+							if (!snapshot) snapshot = this.snapshotWindowsTree();
+							await this.focusWindowsItem(itemID, id);
+							try { await this.restoreWindowsTree(snapshot, id); } catch (e) { Zotero.logError(e); }
+							if (!pdfPath) this.showStatus("已定位到对应的 Zotero 分类。", 2500);
+						} catch (error) {
+							if (!pdfPath || locating) throw error;
+							Zotero.logError(error);
+							this.showStatus("PDF 已处理，但未能高亮条目。" + error.message, 5000);
+						}
 						result = { ok: true };
 					} catch (e) {
 						Zotero.logError(e);
 						result = { ok: false, message: e.message || String(e) };
 					}
-					let response = file.replace(/\.request\.json$/i, ".response.json");
-					await IOUtils.write(response, new TextEncoder().encode(JSON.stringify(result)));
-					await IOUtils.remove(file);
+					entry.phase = "done";
+					if (await IOUtils.exists(file)) {
+						await this.writeWindowsReceipt(response, result);
+						await IOUtils.remove(file, { ignoreAbsent: true });
+					}
+					this._windowsQueue.delete(file);
 				}
 			} finally {
 				this._windowsFolderBusy = false;
+			}
+		},
+
+		async writeWindowsReceipt(file, data) {
+			await IOUtils.write(file, new TextEncoder().encode(JSON.stringify(data)), { tmpPath: file + ".tmp" });
+		},
+
+		async importWindowsPDF(pdfPath, collectionID) {
+			let index = this.getAttachmentFileIndex();
+			let ids = await this.getWindowsFileIDsWithPython([pdfPath]);
+			let locator = ids.get(this.normalizePathForCompare(pdfPath));
+			let existing = await this.findIndexedAttachmentItemByFileID(locator?.fileID, await this.getIndexedAttachmentItemMapByFileID(index));
+			if (existing?.itemID) {
+				await this.refreshFileIDMatchedAttachmentPath(existing.attachment, pdfPath, locator.fileID, index);
+				if (collectionID) await this.addExistingItemToCollection(existing.itemID, collectionID);
+				await this.setAttachmentFileIndex(index);
+				await this.updateWindowsPDFImportRemark(pdfPath, existing.itemID);
+				this.showStatus("PDF 已存在，已检查分类归属。", 4000);
+				return existing.itemID;
+			}
+			let identifier = await this.extractIdentifierFromPDFMetadata(pdfPath);
+			if (!identifier?.value) throw new Error("PDF 元数据中未发现 DOI 或 ISBN；请先在 Zotero 中添加链接附件并识别文献。");
+			let items = await this.getLibraryIdentifierItemMap(identifier.type);
+			let itemID = this.normalizeIdentifierValues(identifier).map(key => items.get(key)).find(Boolean);
+			if (itemID) {
+				await this.attachOrMirrorPDFForExistingItem({ itemID, pdfPath, collectionID, index });
+			} else {
+				let item = await this.createLinkedPDFItemFromIdentifier({ identifier, pdfPath, collectionID, index });
+				itemID = item?.id;
+			}
+			await this.setAttachmentFileIndex(index);
+			await this.updateWindowsPDFImportRemark(pdfPath, itemID);
+			this.showStatus("PDF 已添加到 Zotero 对应分类。", 4000);
+			return itemID;
+		},
+
+		async updateWindowsPDFImportRemark(pdfPath, itemID) {
+			let prefix = PathUtils.filename(pdfPath).match(/^([^_\r\n]+)_/)?.[1].trim();
+			if (!prefix || !itemID) return;
+			try {
+				let item = await Zotero.Items.getAsync(itemID);
+				if (!item?.isRegularItem?.()) return;
+				let extra = item.getField("extra") || "";
+				let newline = extra.includes("\r\n") ? "\r\n" : "\n";
+				let remark = `remark: ${prefix}`;
+				let updated = false;
+				let lines = extra.split(/\r?\n/).flatMap(line => {
+					if (!/^\s*remark\s*:/i.test(line)) return [line];
+					if (updated) return [];
+					updated = true;
+					return [remark];
+				});
+				let next = updated ? lines.join(newline)
+					: extra + (extra && !extra.endsWith("\n") ? newline : "") + remark;
+				if (next !== extra) {
+					item.setField("extra", next);
+					await item.saveTx();
+				}
+			}
+			catch (error) {
+				Zotero.logError(error);
+				this.showStatus("PDF 已处理，但未能写入条目简记。", 5000);
 			}
 		},
 
@@ -8891,7 +10548,8 @@ finally:
 			}
 		},
 
-		showStatus(message, closeAfter = 1200) {
+		showStatus(message, closeAfter = 1200, startup = false) {
+			if (!startup && !this.operationNoticesEnabled()) return null;
 			try {
 				let progressWindow = new Zotero.ProgressWindow();
 				progressWindow.changeHeadline("ZotLink");

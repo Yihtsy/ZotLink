@@ -1,16 +1,21 @@
 # ZotLink 功能细化
 
-适用版本：`0.8.0`
+适用版本：`0.9.0`
+
+写入 DOI 元数据时，按 DOI 获取 Crossref 题录，匹配成功后将完整题名写入 /Title。独立副标题通常用“: ”连接，主标题以问号、叹号等结尾时仅加空格。保留题名标点，不截短，不重复已有副标题。查无题名、网络失败或 DOI 不符时保留原标题。标题栏仍显示文件名，不改 XMP 题名。纯改名不改 PDF 内容。
 
 开发中的 Zotero 状态冲突、回收站残留、跨分类重复条目和 UI 刷新问题，统一记录在 `DEVELOPMENT_NOTES.md`。
 
 ## Windows PDF 右键工具
 
+- Windows Rename article/book 的优先级：先检查 PDF doi/doiURL 元数据；缺少时先检查 cnkiDbcode 和 cnkiFilename，字段不齐再扫描 PDF 前 20 页文字。已有 DOI 但题录不可用时也可回退 CNKI；键名兼容大小写，冲突停止（手册 I5）。
+- 仅内存解析 CNKI 作者、年份、中文标题；单作者全名、双作者空格连接、多作者第一作者加“等”。失败不改名、不写 PDF，不影响 DOI 成功流程或另外两个右键命令。
+
 - PDF 文件右键 ZotLink 子菜单：Update DOI metadata only、Rename article/book、Align PDF page labels。
 - 三项命令关闭 Zotero 后仍可运行，批量调用合并排队并用自动消失的非模态软提示汇报；命名已一致时不重命名。页码对齐也负责 DOI 元数据补写，用出版社特征及最多前后各 3 页的线索定位正文，不遍历中间页文字。
-- XPI 加载时注册当前用户菜单并释放独立 Python 助手；禁用或卸载清理；无需 pydfdoi，保留 Python 及 pikepdf、pypdf、requests 依赖。
-- DOI 元数据存在时禁止页面覆盖，只有缺失 /doi 才扫描前 20 页；doiURL 始终按 doi 补全或修正。
-- 引用式命名保留原作者/编者、出版社年份、书籍版本和 280 字符路径策略。页码只处理具有常规页码范围的篇章，额外前置第一页为 cover page。
+- XPI 加载时注册当前用户菜单并释放独立 Python 助手；禁用或卸载清理；Windows PDF 右键 DOI 提取依赖 pydfdoi>=0.1.4，另需 Python 及 pikepdf、pypdf、requests 依赖。
+- DOI 元数据优先；缺少 doi 时先从有效 doiURL 反推，两者均不可用时 Windows PDF 工具才扫描前 20 页。doiURL 与已有 doi 冲突时仍按 doi 修正。
+- 引用式命名保留原作者/编者、出版社年份、书籍版本和 259 个 UTF-16 代码单元的路径上限。页码只处理具有常规页码范围的篇章，额外前置第一页为 cover page。
 - 功能入口、限制和行为详见 USER_MANUAL.md 的 I1-I4。
 
 ## 附件管理目标
@@ -127,8 +132,8 @@ extensions.zotlink.attachmentFileIndex
 
 ## PDF DOI 元数据写回与页码对齐
 
-- 新增/导入 PDF 文件附件后，ZotLink 会读取父条目的 DOI。
-- 如果父条目存在 DOI，且 PDF 源文件中缺少 `/doi` 或 `/doiURL`，则通过 Python `pikepdf` 补写缺失字段。
+- 新增/导入 PDF、单篇右键及全库写入时，优先读取 PDF doi，其次从有效 doiURL 反推，最后回退父条目 DOI；缺失字段通过 Python `pikepdf` 补写。
+- 引用式改名使用最终确定的 DOI，忽略不同 DOI 的旧缓存；PDF 中的 DOI 不会自动覆盖 Zotero 条目 DOI。
 - 如果 PDF 已经同时存在且匹配的 `/doi` 和 `/doiURL`，则跳过，不覆盖已有 metadata。
 - 如果 PDF 已经同时存在 `/doi` 和 `/doiURL`，但 `/doiURL` 与 `/doi` 不一致，则以 `/doi` 为准覆盖 `/doiURL`。
 - 设置页提供 `写入全库 PDF DOI 元数据并对齐页码` 按钮，可对当前个人库中的 PDF 附件统一执行一次。
@@ -141,11 +146,11 @@ extensions.zotlink.attachmentFileIndex
 ## 主 PDF 重命名
 
 - `0.3.0` 新增可配置的主 PDF 重命名功能，默认关闭。
-- 设置项 `autoRenameAttachmentsEnabled` 控制新增或同步流程中是否自动重命名主 PDF。
-- 设置项 `attachmentRenamePattern` 控制命名规则，默认值为 `{author} {year} {title}`。
-- 支持占位符 `{author}`、`{authors}`、`{year}`、`{title}`、`{doi}`。
+- 设置项 `autoRenameNewAttachments` 控制首次导入时是否自动重命名主 PDF。
+- 设置项 `renameTemplate` 控制命名规则，默认值为 `ca% y% t% [lt%]`。
+- 支持占位符 ca%、fa%、y%、t%、lt%（见 D7）。
 - 自动触发时只处理父条目的主 PDF，不会批量重命名同一条目下的其他 PDF 附件。
-- 条目右键菜单新增 `ZotLink -> 按规则重命名主 PDF`。
+- 条目右键菜单新增 `ZotLink -> 按模板重命名主 PDF`。
 - 右键普通条目时只处理该条目的主 PDF；右键具体 PDF 附件时只处理该附件。
 - 重命名使用移动语义，并在成功后更新 Zotero 链接附件路径、刷新机内码索引和 collection 快捷方式镜像。
 
@@ -164,6 +169,8 @@ extensions.zotlink.attachmentFileIndex
 
 ## 设置
 
+- 新增分类或子分类保存后自动创建完整层级对应的磁盘文件夹；复用已有目录，不导入 PDF 或移动文件；详见手册 A6。
+
 - 单文件自动处理与全库更新项目独立保存，单文件勾选不再决定全库操作。
 - 单文件保留原默认值；全库默认仅勾选 DOI 元数据，页码及查看设置默认关闭。
 - 全库区域首行左侧“从顶层文件夹重建链接库”、右侧“检查并修复全库附件链接”；下方为独立勾选项目及更新按钮。
@@ -176,5 +183,5 @@ extensions.zotlink.attachmentFileIndex
 - `lastMoveReport`：最近一次移动或修复结果。
 - `lastIndexReport`：最近一次全库初始化结果。
 - `attachmentFileIndex`：附件机内码索引。
-- `autoRenameAttachmentsEnabled`：是否在新增或同步流程中自动按规则重命名主 PDF。
-- `attachmentRenamePattern`：主 PDF 重命名规则。
+- `autoRenameNewAttachments`：是否在首次导入时自动按模板重命名主 PDF。
+- `renameTemplate`：主 PDF 重命名规则。

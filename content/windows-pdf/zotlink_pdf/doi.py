@@ -3,8 +3,22 @@
 from __future__ import annotations
 
 import re
+from html import unescape
+from urllib.parse import unquote, urlsplit
 
 DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.IGNORECASE)
+
+
+def doi_from_url(raw: str | None) -> str | None:
+    """Accept DOI resolver URLs only, not DOI-looking strings on other hosts."""
+    try:
+        url = urlsplit(unescape(str(raw or "").strip()))
+        if url.scheme.lower() not in {"http", "https"} or url.netloc.lower() not in {"doi.org", "dx.doi.org"}:
+            return None
+        doi = normalize_doi(unquote(url.path.lstrip("/")))
+        return doi if doi and re.fullmatch(r"10\.\d{4,9}/\S+", doi, re.I) else None
+    except ValueError:
+        return None
 
 
 def normalize_doi(raw: str | None) -> str | None:

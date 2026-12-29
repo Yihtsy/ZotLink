@@ -8,29 +8,20 @@ import tempfile
 from pathlib import Path
 
 import pikepdf
-from pypdf import PdfReader
-from .doi import find_doi, normalize_doi
+from importlib.metadata import PackageNotFoundError, version
 
 
-def extract_doi_from_text(reader: PdfReader, max_pages: int = 20) -> str | None:
-    for index in range(min(len(reader.pages), max_pages)):
-        text = reader.pages[index].extract_text() or ""
-        doi = find_doi(text)
-        if doi:
-            return doi
-    return None
-
-
-def extract_doi(path: Path | str, max_pages: int = 20) -> str | None:
-    reader = PdfReader(str(path))
-    for key, value in (reader.metadata or {}).items():
-        if str(key).lstrip("/").casefold() == "doi":
-            doi = normalize_doi(str(value or ""))
-            if not doi or not re.fullmatch(r"10\.\d{4,9}/\S+", doi, re.I):
-                raise ValueError("PDF 的 /doi 存在但无效；请先修正该字段，未扫描页面")
-            return doi
-    # DOI URL is decorative: it cannot override or substitute for /doi.
-    return extract_doi_from_text(reader, max_pages=max_pages)
+def extract_pdf_doi(path: Path | str, max_pages: int = 20) -> str | None:
+    install = 'py -3 -m pip install --upgrade "pydfdoi>=0.1.4"'
+    try:
+        installed = version("pydfdoi")
+        release = re.match(r"^(\d+)\.(\d+)\.(\d+)", installed)
+        if not release or tuple(map(int, release.groups())) < (0, 1, 4):
+            raise RuntimeError(f"当前 pydfdoi 版本为 {installed}，请运行 {install}")
+        from pydfdoi import extract_doi
+    except (PackageNotFoundError, ImportError) as error:
+        raise RuntimeError(f"缺少可用的 pydfdoi，请运行 {install}") from error
+    return extract_doi(path, max_pages=max_pages)
 
 
 def commit_pdf(path: Path, temporary: Path) -> None:
@@ -62,21 +53,36 @@ def commit_pdf(path: Path, temporary: Path) -> None:
             backup.unlink(missing_ok=True)
 
 
-def write_pdf_metadata(path: Path | str, doi: str, *, title_from_filename: bool = True, title: str | None = None) -> bool:
+def lookup_document_title(doi, item=None):
+    from .citation import document_title
+    from .crossref import fetch_crossref_item as lookup
+
+    if not doi:
+        return None
+    if item is None:
+        try:
+            item = lookup(doi)
+        except Exception:
+            return None
+    return document_title(item, doi)
+
+
+def write_pdf_metadata(path: Path | str, doi: str, *, crossref_item=None, title_from_filename: bool = False, title: str | None = None) -> bool:
     path = Path(path)
+    full_title = lookup_document_title(doi, crossref_item)
     fd, name = tempfile.mkstemp(prefix="zotlink-write-", suffix=".pdf", dir=path.parent)
     os.close(fd)
     temporary = Path(name)
     try:
         with pikepdf.open(path) as pdf:
-            wanted_title = title if title is not None else path.stem if title_from_filename else None
             expected = {"/doi": doi, "/doiURL": f"https://doi.org/{doi}"}
-            if wanted_title is not None:
-                expected["/Title"] = wanted_title
+            if full_title:
+                expected["/Title"] = full_title
             changed = any(str(pdf.docinfo.get(key, "")) != value for key, value in expected.items())
             action = pdf.Root.get("/OpenAction")
             correct_action = (isinstance(action, pikepdf.Array) and len(action) == 2 and len(pdf.pages)
-                              and action[0].objgen == pdf.pages[0].obj.objgen and str(action[1]) == "/Fit")
+                              and getattr(action[0], "objgen", None) == pdf.pages[0].obj.objgen
+                              and str(action[1]) == "/Fit")
             preferences = pdf.Root.get("/ViewerPreferences", {})
             changed = changed or not correct_action or preferences.get("/DisplayDocTitle") is not False
             if "/Metadata" in pdf.Root:
@@ -91,10 +97,12 @@ def write_pdf_metadata(path: Path | str, doi: str, *, title_from_filename: bool 
                 return False
             pdf.docinfo["/doi"] = doi
             pdf.docinfo["/doiURL"] = f"https://doi.org/{doi}"
-            if title is not None:
-                pdf.docinfo["/Title"] = title
-            elif title_from_filename:
-                pdf.docinfo["/Title"] = path.stem
+            for key in list(pdf.docinfo):
+                tail = re.split(r"[/}:#]", str(key))[-1].casefold()
+                if tail in {"doi", "doiurl"}:
+                    pdf.docinfo[key] = doi if tail == "doi" else f"https://doi.org/{doi}"
+            if full_title:
+                pdf.docinfo["/Title"] = full_title
             if len(pdf.pages):
                 pdf.Root.OpenAction = pikepdf.Array([pdf.pages[0].obj, pikepdf.Name("/Fit")])
             if "/ViewerPreferences" not in pdf.Root:
@@ -108,7 +116,7 @@ def write_pdf_metadata(path: Path | str, doi: str, *, title_from_filename: bool 
                             metadata[key] = doi
                         elif key.rsplit(":", 1)[-1].casefold() == "doiurl":
                             metadata[key] = f"https://doi.org/{doi}"
-            pdf.save(temporary)
+            pdf.save(temporary, fix_metadata_version=False)
         commit_pdf(path, temporary)
         return True
     finally:

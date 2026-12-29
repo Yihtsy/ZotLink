@@ -1,13 +1,18 @@
 # ZotLink Windows PDF Helpers
 
-Applicable version: ZotLink 0.8.0.
+Applicable version: ZotLink 0.9.0.
 
-- This is an independent snapshot adapted from Yihtsy's PDF-DOI tool source on 2026-10-15, distributed under the project's MIT license. It never imports the installed `pydfdoi` package or files from the neighboring project.
-- Runtime: Windows Python 3 with its `pyw` launcher and standard tkinter, plus `pikepdf`, `pypdf`, and `requests`. Install dependencies with `py -3 -m pip install pikepdf pypdf requests`.
+- This is an independent snapshot adapted from Yihtsy's PDF-DOI tool source on 2026-10-15, distributed under the project's MIT license. DOI extraction uses the public `pydfdoi.extract_doi` API.
+- Runtime: Windows Python 3 with its `pyw` launcher and standard tkinter, plus `pikepdf`, `pypdf`, `requests`, and `pydfdoi>=0.1.4`. Install with `py -3 -m pip install --upgrade "pydfdoi>=0.1.4" pikepdf pypdf requests`.
 - The XPI releases these helpers to `%LOCALAPPDATA%\ZotLink\windows-menu\pdf` on startup and registers three PDF context commands under ZotLink. Commands also work when Zotero is closed; matching indexed links are reconciled on the next Zotero startup.
-- DOI: `/doi` is authoritative, including an invalid existing value (which stops rather than rescans). `doiURL` does not identify the work. Only an absent `/doi` triggers page text extraction, up to 20 pages, without OCR.
+- DOI extraction follows pydfdoi semantics. Version 0.1.4 checks Info `doi`, then `doiURL`, then page text (up to 20 pages, no OCR). XMP-only DOI fields are outside its current coverage. The update, rename and page-label commands write back the recovered DOI and canonical URL.
 - Page labels: conventional page ranges for components (articles, proceedings papers, chapters); skip whole-publication containers and article numbers. Text evidence infers the component start; additional pages use the existing front/back placement logic. An extra leading page is labeled `cover page`.
 - Writes are staged and validated, then written through the original file to preserve its file ID. A rollback backup is retained if restoring a failed write also fails. Renames use file moves and never overwrite an existing PDF.
 - The Python source is bundled; the interpreter and third-party dependencies are not. Network access is required for Crossref queries.
 - Align PDF page labels also writes DOI metadata. Article-start inference reads at most three leading and three trailing pages, uses publisher/aggregator signatures and Crossref title/page evidence, and never extracts middle-page text. See PAGE_LABEL_FORMATS.md. Filename matches skip renaming; fully matching metadata skips rewriting.
 - Nearby context invocations are collected by a file-based batch worker, which does not require Zotero to run. Completion uses an auto-closing, non-modal tkinter notice rather than a Windows message box.
+- Rename-only CNKI fallback: check PDF doi/doiURL metadata first. If absent, check CNKI Info fields before scanning page text; only an incomplete CNKI pair permits the existing text-search fallback. An existing metadata DOI with no usable citation can also fall back to CNKI. Require both cnkiDbcode and cnkiFilename (case-insensitive keys, conflicting variants rejected). Fetch the stable oversea.cnki.net/openlink/detail endpoint with verified HTTPS; parse .title-one, #authorpart and .top-tip or citation meta fields in memory only. Never save HTML or dynamic v URLs. One author uses the full name, two use a space, three or more use the first author's full name plus 等. Failed parsing never changes the PDF; successful fallback moves only, without rewriting its bytes.
+- CNKI HTTP 404/429/500/502/503/504 and connection/timeouts get at most one retry. The completion report distinguishes HTTP errors, timeouts, connection failures and TLS certificate errors; certificates are never bypassed.
+- After repeated HTTP 404, CNKI may get one further attempt through the enabled Windows HTTP(S) proxy even if CNKI is listed in the system proxy bypass list. The existing system proxy is read only; no ports or credentials are hardcoded and no system setting is changed.
+
+- Rename article/book (R) uses the same renderer as Zotero's --plan-rename entry. The latter returns the filename without moving or writing the source PDF. The plugin exports the saved template to rename.json. Default: ca% y% t% [lt%]. See D7 for tokens and UTF-16 path limits.

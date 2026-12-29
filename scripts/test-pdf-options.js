@@ -28,6 +28,13 @@ plugin.showSoftReport = () => {};
     assert.equal(options.openToFirstPage, false);
     assert.equal(options.displayTitleFileName, false);
     const pane = fs.readFileSync(path.join(__dirname, "../content/preferences.xhtml"), "utf8");
+    const boxes = [...pane.matchAll(/<html:input type="checkbox" id="([^"]+)" aria-labelledby="([^"]+)"/g)];
+    assert.deepStrictEqual(boxes.map(m => m[1]).sort(), Array.from(definitions, d => d[0]).sort());
+    for (const [, id, caption] of boxes) {
+        assert.ok(pane.includes('<html:span id="' + caption + '">'));
+        assert.ok(!pane.includes('for="' + id + '"') && !pane.includes('control="' + id + '"'));
+    }
+    assert.ok(!pane.includes("<html:label") && !pane.includes("<checkbox "));
     const buttonIDs = [...pane.matchAll(/<button id="([^"]+)"/g)].map(match => match[1]);
     assert.equal(buttonIDs[0], "zotlink-import-root-pdf-library");
     assert.equal(buttonIDs[1], "zotlink-repair-all-library-links");

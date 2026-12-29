@@ -11,7 +11,7 @@ from unittest.mock import patch
 BASE = Path(__file__).resolve().parents[1] / "content" / "windows-pdf"
 sys.path.insert(0, str(BASE))
 from pypdf import PdfReader, PdfWriter
-from zotlink_pdf.pdf import extract_doi, write_pdf_metadata
+from zotlink_pdf.pdf import extract_pdf_doi as extract_doi, write_pdf_metadata
 from zotlink_pdf.page_labels import update_pdf_page_labels_from_crossref
 from zotlink_pdf.page_labels import _infer_article_start_index, parse_crossref_page_range
 from zotlink_pdf.citation import build_citation_filename
@@ -19,6 +19,14 @@ from runner import run, main, write_json, drain_tasks
 
 
 class PDFTests(unittest.TestCase):
+    def test_operation_notice_settings(self):
+        from runner import operation_notices_enabled
+        with patch("runner.__file__", str(self.path.parent / "runner.py")):
+            self.assertTrue(operation_notices_enabled())
+            for settings, expected in [({"template":"t%"}, True), ({"showOperationNotices":False}, False), ({"showOperationNotices":True}, True)]:
+                write_json(self.path.parent / "rename.json", settings)
+                self.assertEqual(operation_notices_enabled(), expected)
+
     def test_crossref_network_errors_are_actionable(self):
         import requests
         from zotlink_pdf.crossref import fetch_crossref_item
@@ -32,6 +40,9 @@ class PDFTests(unittest.TestCase):
                 self.assertEqual(get.call_args.kwargs["timeout"], (5.0, 20.0))
 
     def setUp(self):
+        offline = patch("zotlink_pdf.crossref._SESSION.get", side_effect=OSError("offline"))
+        offline.start()
+        self.addCleanup(offline.stop)
         self.directory = tempfile.TemporaryDirectory(prefix="zotlink-pdf-test-")
         self.path = Path(self.directory.name) / "Original.pdf"
 
@@ -55,20 +66,54 @@ class PDFTests(unittest.TestCase):
 
     def test_metadata_priority_never_scans_pages(self):
         self.pdf(metadata={"/doi": "10.4018/978-1-61350-447-5.ch005", "/doiURL": "https://doi.org/10.9999/wrong"})
-        with patch("zotlink_pdf.pdf.extract_doi_from_text", side_effect=AssertionError("must not scan")):
+        with patch("pydfdoi.pdf.extract_doi_from_text", side_effect=AssertionError("must not scan")):
             self.assertEqual(extract_doi(self.path), "10.4018/978-1-61350-447-5.ch005")
 
-    def test_missing_doi_scans_even_if_url_exists(self):
-        self.pdf(metadata={"/doiURL": "https://doi.org/10.9999/decoration"})
-        with patch("zotlink_pdf.pdf.extract_doi_from_text", return_value="10.1000/from-pages") as scan:
-            self.assertEqual(extract_doi(self.path), "10.1000/from-pages")
-            scan.assert_called_once()
+    def test_missing_doi_uses_url_without_scanning(self):
+        for url in ["https://doi.org/10.4018/978-1.ch005", "http://dx.doi.org/10.4018/978-1.ch005"]:
+            self.pdf(metadata={"/doiURL": url})
+            with patch("pydfdoi.pdf.extract_doi_from_text", side_effect=AssertionError("must not scan")):
+                self.assertEqual(extract_doi(self.path), "10.4018/978-1.ch005")
 
-    def test_invalid_existing_doi_does_not_rescan(self):
-        self.pdf(metadata={"/doi": "invalid"})
-        with patch("zotlink_pdf.pdf.extract_doi_from_text", side_effect=AssertionError("must not scan")):
-            with self.assertRaises(ValueError):
-                extract_doi(self.path)
+    def test_invalid_url_uses_existing_text_fallback(self):
+        self.pdf(metadata={"/doiURL": "invalid DOI URL"})
+        with patch("pydfdoi.pdf.extract_doi_from_text", return_value="10.1000/from-pages"):
+            self.assertEqual(extract_doi(self.path), "10.1000/from-pages")
+
+    def test_url_backfill_through_all_windows_commands(self):
+        item = {"DOI": "10.1000/from-url", "type": "journal-article", "page": "100-102",
+                "title": ["Example"], "author": [{"family": "Smith"}], "published": {"date-parts": [[2024]]}}
+        for mode in ["doi-metadata-only", "rename", "page-labels"]:
+            self.pdf(metadata={"/doiURL": "https://doi.org/10.1000/from-url"})
+            with patch("pydfdoi.pdf.extract_doi_from_text", side_effect=AssertionError("must not scan")), \
+                 patch("zotlink_pdf.crossref.fetch_crossref_item", return_value=item) as lookup:
+                result = run(self.path, mode)
+            target = Path(result["path"])
+            self.assertEqual(PdfReader(target).metadata["/doi"], "10.1000/from-url")
+            self.assertEqual(PdfReader(target).metadata["/doiURL"], "https://doi.org/10.1000/from-url")
+            self.assertEqual(PdfReader(target).metadata["/Title"], "Example")
+            lookup.assert_called_once_with("10.1000/from-url")
+
+    def test_xmp_only_is_outside_pydfdoi_014_support(self):
+        import pikepdf
+        self.pdf()
+        with pikepdf.open(self.path, allow_overwriting_input=True) as pdf:
+            with pdf.open_metadata(set_pikepdf_as_editor=False, update_docinfo=False) as meta:
+                meta["pdfx:doiURL"] = "https://doi.org/10.1000/xmp-url"
+            pdf.save(self.path)
+        self.assertIsNone(extract_doi(self.path))
+
+    def test_frontiers_text_doi_and_page_limit(self):
+        doi = "10.3389/fninf.2015.00016"
+        self.pdf(pages=2, texts=[f"doi: {doi}", "Second page"])
+        self.assertIsNone(extract_doi(self.path, max_pages=0))
+        self.assertEqual(extract_doi(self.path, max_pages=1), doi)
+        item = {"DOI": doi, "type": "journal-article", "title": ["Example"],
+                "author": [{"family": "Smith"}], "published": {"date-parts": [[2015]]}}
+        with patch("zotlink_pdf.crossref.fetch_crossref_item", return_value=item) as lookup:
+            result = run(self.path, "rename-plus")
+        lookup.assert_called_once_with(doi)
+        self.assertEqual(Path(result["path"]).name, "Smith 2015 Example [J].pdf")
 
     def test_write_metadata_keeps_identity_and_corrects_url(self):
         self.pdf(metadata={"/doi": "10.1000/example", "/doiURL": "wrong"})
@@ -148,7 +193,7 @@ class PDFTests(unittest.TestCase):
 
     def test_alignment_uses_existing_doi_and_repairs_url(self):
         self.pdf(metadata={"/doi": "10.1000/example", "/doiURL": "wrong"})
-        with patch("zotlink_pdf.pdf.extract_doi_from_text", side_effect=AssertionError("must not rescan DOI")), \
+        with patch("pydfdoi.pdf.extract_doi_from_text", side_effect=AssertionError("must not rescan DOI")), \
              patch("zotlink_pdf.crossref.fetch_crossref_item", return_value={"DOI": "10.1000/example", "type": "journal-article", "page": "100-101"}):
             run(self.path, "page-labels")
         self.assertEqual(PdfReader(self.path).metadata["/doiURL"], "https://doi.org/10.1000/example")
@@ -174,6 +219,7 @@ class PDFTests(unittest.TestCase):
             result = run(self.path, "rename")
         renamed = Path(result["path"])
         self.assertEqual(renamed.name, "Smith 2025 Main title  Subtitle.pdf")
+        self.assertEqual(PdfReader(renamed).metadata["/Title"], "Main title: Subtitle")
         self.assertFalse(self.path.exists())
         self.assertEqual(PdfReader(renamed).metadata["/doiURL"], "https://doi.org/10.1000/example")
         before = renamed.read_bytes(), renamed.stat().st_mtime_ns
@@ -184,6 +230,37 @@ class PDFTests(unittest.TestCase):
         self.assertTrue(repeated["skipped"])
         self.assertIn("已与目标相符", repeated["message"])
         self.assertEqual((renamed.read_bytes(), renamed.stat().st_mtime_ns), before)
+
+    def test_rename_modes_omit_zero_edition(self):
+        for mode, edition, suffix in (
+            ("rename", 0, ""),
+            ("rename-plus", "0", " [M]"),
+        ):
+            with self.subTest(mode=mode):
+                self.pdf(metadata={"/doi": "10.1000/example"})
+                item = {
+                    "DOI": "10.1000/example",
+                    "type": "book",
+                    "title": ["Main title"],
+                    "author": [{"family": "Smith"}],
+                    "published-print": {"date-parts": [[2025]]},
+                    "edition-number": edition,
+                }
+                with patch("zotlink_pdf.crossref.fetch_crossref_item", return_value=item):
+                    renamed = Path(run(self.path, mode)["path"])
+                self.assertEqual(renamed.name, f"Smith 2025 Main title{suffix}.pdf")
+
+    def test_rename_plus_keeps_type_marker_last_on_collision(self):
+        self.pdf(metadata={"/doi": "10.1000/example"})
+        item = {"DOI": "10.1000/example", "type": "book-chapter", "title": ["Main title"],
+                "author": [{"family": "Smith"}], "published-print": {"date-parts": [[2025]]}}
+        occupied = self.path.with_name("Smith 2025 Main title [C].pdf")
+        occupied.write_bytes(b"existing")
+        with patch("zotlink_pdf.crossref.fetch_crossref_item", return_value=item):
+            renamed = Path(run(self.path, "rename-plus")["path"])
+            self.assertEqual(renamed.name, "Smith 2025 Main title (2) [C].pdf")
+            self.assertFalse(run(renamed, "rename-plus")["renamed"])
+        self.assertEqual(occupied.read_bytes(), b"existing")
 
     def test_batch_deduplicates_and_reports_once_without_zotero(self):
         base = Path(self.directory.name)
@@ -219,13 +296,78 @@ class PDFTests(unittest.TestCase):
         for pdf in [self.path, other]:
             self.assertEqual(PdfReader(pdf).metadata["/doiURL"], "https://doi.org/10.1000/example")
 
+    def test_rename_plan_matches_shell_and_preserves_source(self):
+        self.pdf(metadata={"/doi": "10.1000/example"})
+        original = self.path.read_bytes()
+        item = {"DOI": "10.1000/example", "type": "journal-article", "title": ["Main: Sub"],
+                "author": [{"family": name} for name in ["Li", "Smith", "Park"]],
+                "published-print": {"date-parts": [[2025]]}}
+        output = self.path.parent / "plan.json"
+        write_json(self.path.parent / "rename.json", {"template": "[lt%] fa%_ca% (y%) t%"})
+        with patch("runner.__file__", str(self.path.parent / "runner.py")), patch(
+                "zotlink_pdf.crossref.fetch_crossref_item", return_value=item):
+            main(["--plan-rename", str(self.path), item["DOI"], str(output)])
+            plan = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(plan["filename"], "[J] Li_Li et al. (2025) Main  Sub.pdf")
+            self.assertEqual(original, self.path.read_bytes())
+            self.assertEqual(Path(run(self.path, "rename-plus")["path"]).name, plan["filename"])
+
+    def test_utf16_limits_and_collisions(self):
+        from zotlink_pdf.citation import render_filename, DEFAULT_TEMPLATE, path_units
+        args = dict(parent=self.path.parent, ca="Smith", fa="Smith", title="📚" * 240,
+                    year=2022, subtitle="drop this", code="J", current=self.path)
+        with patch.object(Path, "exists", side_effect=[True, False]):
+            name = render_filename(DEFAULT_TEMPLATE, **args)
+        self.assertTrue(name.endswith(" (2) [J].pdf"))
+        self.assertNotIn("drop this", name)
+        self.assertLessEqual(path_units(str(self.path.parent / name)), 259)
+        self.assertLessEqual(path_units(name), 255)
+
+    def test_template_validation_and_type_optional(self):
+        from zotlink_pdf.citation import render_filename
+        args = dict(parent=self.path.parent, ca="Li & Ma", fa="Li", year=2023, title="Title")
+        self.assertEqual(render_filename("t%_fa%", **args), "Title_Li.pdf")
+        for bad in ["bad%", "t%/fa%", "CON", "t%.pdf", "t% [lt%]", "t%: y%"]:
+            with self.assertRaises(ValueError):
+                render_filename(bad, **args)
+
+    def test_plan_rejects_different_doi(self):
+        self.pdf()
+        with patch("zotlink_pdf.crossref.fetch_crossref_item", return_value={"DOI":"10.1000/wrong"}):
+            with self.assertRaisesRegex(ValueError, "不同 DOI"):
+                run(self.path, "rename-plus", plan_only=True, effective_doi="10.1000/right")
+
     def test_book_editor_edition_and_path_limit(self):
         item = {"type": "book", "title": ["Main title"], "subtitle": ["x" * 300], "editor": [{"family": "Smith"}], "edition-number": 2, "created": {"date-parts": [[2020]]}}
         name = build_citation_filename(item, parent=self.path.parent)
         self.assertIn("(ed.)", name)
         self.assertIn("(2nd ed.)", name)
-        self.assertLessEqual(len(str(self.path.parent / name)), 280)
+        self.assertLessEqual(len(str(self.path.parent / name)), 259)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_legacy_title_arguments_preserve_info_and_xmp(tmp_path):
+    import pikepdf
+    from zotlink_pdf.pdf import write_pdf_metadata
+
+    for i, original in enumerate((None, "", "Publisher title")):
+        path = tmp_path / f"source{i}.pdf"
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page()
+            if original is not None:
+                pdf.docinfo["/Title"] = original
+            with pdf.open_metadata(update_docinfo=False, set_pikepdf_as_editor=False) as meta:
+                meta["dc:title"] = "Independent XMP title"
+            pdf.save(path)
+        write_pdf_metadata(path, "10.1000/example", title="New name", title_from_filename=True, crossref_item={})
+        target = path.rename(tmp_path / f"renamed{i}.pdf")
+        with pikepdf.open(target) as pdf:
+            assert ("/Title" in pdf.docinfo) == (original is not None)
+            if original is not None:
+                assert str(pdf.docinfo["/Title"]) == original
+            assert pdf.open_metadata()["dc:title"] == "Independent XMP title"
+            assert pdf.Root.ViewerPreferences.DisplayDocTitle is False
+            assert str(pdf.docinfo["/doiURL"]) == "https://doi.org/10.1000/example"

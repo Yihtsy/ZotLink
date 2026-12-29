@@ -21,6 +21,21 @@
 			</vbox>
 
 			<vbox style="margin-bottom: 18px;">
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-operation-notices" aria-labelledby="zotlink-operation-notices-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-operation-notices-text">显示文献操作软弹窗（启动检查始终提示）</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-sync-folder-deletes" aria-labelledby="zotlink-sync-folder-deletes-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-sync-folder-deletes-text">在 Windows 中删除文件夹时，同步将对应分类及独属条目移入 Zotero 回收站</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-sync-pdf-deletes" aria-labelledby="zotlink-sync-pdf-deletes-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-sync-pdf-deletes-text">在 Windows 中删除 PDF 时，同步回收条目或切换主分类</html:span>
+				</html:div>
 				<label value="移动快捷键"/>
 				<html:input id="zotlink-move-shortcut"
 				            style="width: 240px; max-width: 100%; box-sizing: border-box; margin-top: 4px;"
@@ -33,18 +48,41 @@
 
 			<vbox style="margin-bottom: 18px;">
 				<label><html:h3>单文件自动处理</html:h3></label>
-				<checkbox id="zotlink-auto-write-doi-metadata"
-				          label="写入 PDF DOI 与 DOI URL 元数据"/>
-				<checkbox id="zotlink-auto-rename-new-attachments"
-				          label="首次导入时按引用信息重命名主 PDF（仅首次导入）"/>
-				<checkbox id="zotlink-auto-align-page-labels"
-				          label="对齐主 PDF 页码标签"/>
-				<checkbox id="zotlink-auto-set-open-first-page"
-				          label="将 PDF 打开页面设置为首页"/>
-				<checkbox id="zotlink-auto-display-title-filename"
-				          label="将 PDF 显示标题设置为文件名"/>
-				<checkbox id="zotlink-use-alert-for-collection-import-completion"
-				          label="Collection 导入完成后使用确认弹窗（默认使用右下角软弹窗）"/>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-auto-write-doi-metadata" aria-labelledby="zotlink-auto-write-doi-metadata-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-auto-write-doi-metadata-text">写入 PDF DOI 与 DOI URL 元数据</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-auto-rename-new-attachments" aria-labelledby="zotlink-auto-rename-new-attachments-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-auto-rename-new-attachments-text">首次导入时按引用信息重命名主 PDF（仅首次导入）</html:span>
+				</html:div>
+				<label value="PDF 命名模板（Windows 右键、条目右键及首次自动改名共用）"/>
+				<html:input id="zotlink-rename-template" placeholder="ca% y% t% [lt%]" maxlength="240"
+				            style="width:100%; box-sizing:border-box;"/>
+				<html:p style="margin:4px 0;">ca% 引用式作者 · fa% 第一作者 · y% 年份 · t% 标题 · lt% 文献类型<br xmlns="http://www.w3.org/1999/xhtml"/>无需填写 .pdf，清空后恢复默认。示例：fa% (y%) t%</html:p>
+				<html:div id="zotlink-template-status" style="margin-bottom:8px;" aria-live="polite"/>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-auto-align-page-labels" aria-labelledby="zotlink-auto-align-page-labels-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-auto-align-page-labels-text">对齐主 PDF 页码标签</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-auto-set-open-first-page" aria-labelledby="zotlink-auto-set-open-first-page-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-auto-set-open-first-page-text">将 PDF 打开页面设置为首页</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-auto-display-title-filename" aria-labelledby="zotlink-auto-display-title-filename-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-auto-display-title-filename-text">将 PDF 显示标题设置为文件名</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-use-alert-for-collection-import-completion" aria-labelledby="zotlink-use-alert-for-collection-import-completion-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-use-alert-for-collection-import-completion-text">Collection 导入完成后使用确认弹窗（默认使用右下角软弹窗）</html:span>
+				</html:div>
 			</vbox>
 
 			<vbox>
@@ -57,10 +95,27 @@
 					        label="检查并修复全库附件链接"
 					        oncommand="Zotero.ZotLink.handlePreferenceAction('repairAllLibraryLinks', this);"/>
 				</hbox>
-				<checkbox id="zotlink-bulk-write-doi-metadata" label="写入 PDF DOI 与 DOI URL 元数据"/>
-				<checkbox id="zotlink-bulk-align-page-labels" label="对齐主 PDF 页码标签（默认关闭）"/>
-				<checkbox id="zotlink-bulk-set-open-first-page" label="将 PDF 打开页面设置为首页（默认关闭）"/>
-				<checkbox id="zotlink-bulk-display-title-filename" label="将 PDF 显示标题设置为文件名（默认关闭）"/>
+				<html:div id="zotlink-link-check-status" role="status" style="max-width:100%;overflow-wrap:anywhere;"/>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-bulk-write-doi-metadata" aria-labelledby="zotlink-bulk-write-doi-metadata-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-bulk-write-doi-metadata-text">写入 PDF DOI 与 DOI URL 元数据</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-bulk-align-page-labels" aria-labelledby="zotlink-bulk-align-page-labels-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-bulk-align-page-labels-text">对齐主 PDF 页码标签（默认关闭）</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-bulk-set-open-first-page" aria-labelledby="zotlink-bulk-set-open-first-page-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-bulk-set-open-first-page-text">将 PDF 打开页面设置为首页（默认关闭）</html:span>
+				</html:div>
+				<html:div style="display:flex; align-items:center; gap:6px; margin:3px 0;">
+					<html:input type="checkbox" id="zotlink-bulk-display-title-filename" aria-labelledby="zotlink-bulk-display-title-filename-text"
+					            style="flex:none; width:16px; height:16px; margin:0; padding:0;"/>
+					<html:span id="zotlink-bulk-display-title-filename-text">将 PDF 显示标题设置为文件名（默认关闭）</html:span>
+				</html:div>
 				<hbox style="margin-bottom: 8px;">
 					<button id="zotlink-update-all-library"
 					        label="按勾选项目更新全库"

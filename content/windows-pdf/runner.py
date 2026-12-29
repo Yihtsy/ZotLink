@@ -1,4 +1,4 @@
-"""Windows PDF context commands bundled with ZotLink, independent of pydfdoi."""
+"""Windows PDF context commands bundled with ZotLink."""
 from __future__ import annotations
 
 import argparse
@@ -11,9 +11,17 @@ from pathlib import Path
 from uuid import uuid4
 
 
+def operation_notices_enabled():
+    try:
+        settings = json.loads(Path(__file__).with_name("rename.json").read_text(encoding="utf-8"))
+        return settings.get("showOperationNotices") is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def notify(text: str) -> None:
     """A bottom-right, auto-closing notice without a modal confirmation."""
-    if os.name != "nt":
+    if os.name != "nt" or not operation_notices_enabled():
         return
     import tkinter as tk
     from tkinter import ttk
@@ -36,27 +44,65 @@ def notify(text: str) -> None:
     window.mainloop()
 
 
-def run(path: Path, mode: str) -> dict:
-    from zotlink_pdf.pdf import extract_doi, write_pdf_metadata
-    from zotlink_pdf.citation import build_citation_filename, unique_path
+def rename_template():
+    from zotlink_pdf.citation import DEFAULT_TEMPLATE, validate_template
+    config = Path(__file__).with_name("rename.json")
+    if not config.exists():
+        return DEFAULT_TEMPLATE
+    return validate_template(json.loads(config.read_text(encoding="utf-8"))["template"])
+
+
+def run(path: Path, mode: str, *, plan_only=False, effective_doi=None) -> dict:
+    from zotlink_pdf.pdf import extract_pdf_doi, write_pdf_metadata
+    from zotlink_pdf.citation import build_citation_filename, PLAIN_TEMPLATE
     from zotlink_pdf.crossref import fetch_crossref_item, is_whole_book_type
     from zotlink_pdf.page_labels import update_pdf_page_labels_from_crossref
+    from zotlink_pdf.cnki import try_cnki_rename
+    from zotlink_pdf.citation import item_year
+    from zotlink_pdf.kinds import citation_type_code
     from pypdf import PdfReader
     import re
 
     if path.suffix.lower() != ".pdf" or not path.is_file():
         raise ValueError("请选择有效的 PDF 文件")
-    doi = extract_doi(path, max_pages=20)
+    rename = mode in {"rename", "rename-plus"}
+    plus = mode == "rename-plus"
+    if rename:
+        template = rename_template() if plus else PLAIN_TEMPLATE
+        doi = effective_doi or extract_pdf_doi(path, max_pages=0)
+        if not doi:
+            fallback = try_cnki_rename(path, doi=None, reason="PDF 元数据没有 DOI", plus=plus, template=template, plan_only=plan_only)
+            if fallback is not None:
+                return fallback
+            doi = extract_pdf_doi(path, max_pages=20)
+    else:
+        doi = extract_pdf_doi(path, max_pages=20)
     if not doi:
         return {"ok": True, "skipped": True, "path": str(path), "message": "未发现 DOI，跳过（仅扫描前 20 页，不执行 OCR）"}
     item = None
     if mode != "doi-metadata-only":
-        item = fetch_crossref_item(doi)
-        if not item or str(item.get("DOI", "")).casefold() != doi.casefold():
-            raise ValueError("Crossref 无匹配记录或返回了不同 DOI，未修改文件")
+        try:
+            item = fetch_crossref_item(doi)
+            if not isinstance(item, dict) or str(item.get("DOI", "")).casefold() != doi.casefold():
+                raise ValueError("Crossref 无匹配记录或返回了不同 DOI，未修改文件")
+            if rename:
+                title = item.get("title")
+                title = title[0] if isinstance(title, list) and title else title
+                people = item.get("author") or item.get("editor") or []
+                if (not isinstance(title, str) or not title.strip()
+                        or not isinstance(people, list) or not people
+                        or any(not isinstance(person, dict) or not (person.get("family") or person.get("name")) for person in people)
+                        or (item_year(item, doi=doi) == "n.d." and not is_whole_book_type(item.get("type")))):
+                    raise ValueError("DOI 题录缺少可用于改名的作者、年份或标题")
+        except (ValueError, RuntimeError, TypeError) as error:
+            if rename:
+                fallback = try_cnki_rename(path, doi=doi, reason=str(error), plus=plus, template=template, plan_only=plan_only)
+                if fallback is not None:
+                    return fallback
+            raise
     if mode == "page-labels":
         plan = update_pdf_page_labels_from_crossref(path, doi=doi, crossref_item=item, max_pages=20)
-        metadata_changed = write_pdf_metadata(path, doi)
+        metadata_changed = write_pdf_metadata(path, doi, crossref_item=item)
         labels_changed = plan is not None and not plan.already_aligned
         message = "无常规页码范围或属于整本书/容器，跳过页码对齐" if plan is None else "页码已对齐，无需重复修改" if plan.already_aligned else "页码已对齐"
         if metadata_changed:
@@ -66,7 +112,7 @@ def run(path: Path, mode: str) -> dict:
         return {"ok": True, "skipped": not (metadata_changed or labels_changed), "changed": metadata_changed or labels_changed,
                 "path": str(path), "doi": doi, "message": message}
     target = path
-    if mode == "rename":
+    if rename:
         copyright_year = None
         if is_whole_book_type(item.get("type")):
             reader = PdfReader(str(path))
@@ -75,19 +121,18 @@ def run(path: Path, mode: str) -> dict:
                 if match:
                     copyright_year = int(match[1])
                     break
-        filename = build_citation_filename(item, doi=doi, parent=path.parent, year_override=copyright_year)
+        filename = build_citation_filename(item, doi=doi, parent=path.parent, year_override=copyright_year,
+                                           extension=path.suffix, template=template, current=path,
+                                           code=citation_type_code(item))
+        if plan_only:
+            return {"filename": filename}
         target = path.with_name(filename)
-        if target != path and target.exists():
-            target = unique_path(target)
-        # Validate the filename before modifying the source PDF.
-        if len(str(target)) > 280 or len(target.name) > 255:
-            raise ValueError("含重名后缀的目标路径超过长度限制，未修改文件")
-    metadata_changed = write_pdf_metadata(path, doi, title=target.stem)
+    metadata_changed = write_pdf_metadata(path, doi, crossref_item=item)
     renamed = target != path
     if target != path:
         path.rename(target)
-    message = "已重命名" if renamed else "文件名已与目标相符，不做重命名" if mode == "rename" else "元数据已更新" if metadata_changed else "元数据已符合要求，无需修改"
-    if mode == "rename" and not renamed and metadata_changed:
+    message = "已重命名" if renamed else "文件名已与目标相符，不做重命名" if rename else "元数据已更新" if metadata_changed else "元数据已符合要求，无需修改"
+    if rename and not renamed and metadata_changed:
         message += "；已更新 DOI 元数据"
     return {"ok": True, "skipped": not (metadata_changed or renamed), "changed": metadata_changed or renamed,
             "renamed": renamed, "path": str(target), "oldPath": str(path), "doi": doi, "message": message}
@@ -115,7 +160,7 @@ def process_one(filename: str, mode: str, base: Path) -> dict:
         result = {"ok": False, "path": str(path), "message": "目标文件已被另一个操作创建，请重试改名" if acquired else
                   "该 PDF 已有任务在进行中；若上次异常中断，请重新加载 ZotLink 清理任务锁"}
     except ModuleNotFoundError as error:
-        result = {"ok": False, "path": str(path), "message": f"缺少 Python 依赖：{error.name}。请运行 py -3 -m pip install pikepdf pypdf requests"}
+        result = {"ok": False, "path": str(path), "message": f"缺少 Python 依赖：{error.name}。请运行 py -3 -m pip install pikepdf pypdf requests pydfdoi"}
     except Exception as error:
         result = {"ok": False, "path": str(path), "message": str(error), "detail": traceback.format_exc()}
     finally:
@@ -143,7 +188,7 @@ def drain_tasks(base: Path, idle_seconds: float = 0.8) -> tuple[list[dict], bool
         for task in tasks:
             try:
                 data = json.loads(task.read_text(encoding="utf-8"))
-                if data.get("mode") not in {"doi-metadata-only", "rename", "page-labels"}:
+                if data.get("mode") not in {"doi-metadata-only", "rename", "rename-plus", "page-labels"}:
                     raise ValueError("未知 PDF 操作")
                 show_notice = show_notice or not data.get("silent", False)
                 for filename in data["files"]:
@@ -163,8 +208,18 @@ def drain_tasks(base: Path, idle_seconds: float = 0.8) -> tuple[list[dict], bool
 
 
 def main(argv: list[str] | None = None, base: Path | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["--plan-rename"]:
+        # Zotero performs the actual move and can roll it back if relinking fails.
+        _, source, doi, output = args
+        try:
+            result = run(Path(source), "rename-plus", plan_only=True, effective_doi=doi if doi != "-" else None)
+        except Exception as exc:
+            result = {"reason": str(exc)}
+        write_json(Path(output), result)
+        return 0
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=["doi-metadata-only", "rename", "page-labels"])
+    parser.add_argument("--mode", required=True, choices=["doi-metadata-only", "rename", "rename-plus", "page-labels"])
     parser.add_argument("--no-dialog", action="store_true")
     parser.add_argument("files", nargs="+")
     args = parser.parse_args(argv)

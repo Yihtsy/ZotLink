@@ -17,3 +17,10 @@ pref("extensions.zotlink.lastMoveReport", "");
 pref("extensions.zotlink.lastIndexReport", "");
 pref("extensions.zotlink.attachmentFileIndex", "{}");
 pref("extensions.zotlink.pendingAttachmentMoves", "{}");
+
+pref("extensions.zotlink.syncWindowsFolderDeletes", false);
+
+pref("extensions.zotlink.syncWindowsPDFDeletes", false);
+
+pref("extensions.zotlink.renameTemplate", "ca% y% t% [lt%]");
+pref("extensions.zotlink.showOperationNotices", true);

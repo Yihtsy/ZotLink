@@ -1,5 +1,37 @@
 # ZotLink Development Notes
 
+## CNKI Rename Fallback (0.8.3)
+
+- 0.8.6 root cause reproduced: Windows Internet Settings explicitly bypass CNKI even though an HTTP(S) proxy is enabled, while Codex shell environment explicitly sends CNKI through the proxy. Default requests returned 404 twice; fetching through the Windows-configured proxy succeeded. On persistent 404 only, read the enabled proxy via urllib.request.getproxies_registry and try it explicitly once. Do not hardcode ports, change registry/settings, disable TLS verification, or log proxy credentials.
+
+- 0.8.5: real user report for CJFQ/JFJW202204008 showed HTTP 404, but the old catch-all misleadingly called it a timeout. The same key subsequently returned HTTP 200, including via installed pyw. Retry transient 404/429/5xx and connection/timeout once; report the actual failure category. Do not claim the cause of a transient 404 is proven.
+
+- 0.8.4 priority correction: for Windows Rename, inspect doi/doiURL metadata first; if missing, try the complete CNKI Info pair before any PDF page-text extraction. Only an incomplete pair allows the existing page DOI search. A CNKI request or parse failure must stop safely rather than scan text.
+
+- Scope: ZotLink-registered Windows Rename article/book only. Canonical PDF Info keys are /cnkiDbcode and /cnkiFilename; missing either prevents any CNKI request. Case variants are accepted only if their normalized values agree.
+- A usable DOI citation takes priority and must never even read CNKI identifiers. Fallback handles unavailable/unusable DOI citations, never a file-write failure after successful DOI processing.
+- Stable endpoint verified live: https://oversea.cnki.net/openlink/detail?dbcode=CJFQ&filename=WYWJ202404006. Do not store redirect v tokens or HTML; only parsed citation data may enter the small process cache. TLS verification remains enabled.
+- Live DOM anchors: .title-one, #authorpart span (ignore sup affiliation markers), .top-tip for year. Standard citation meta fields are also supported. Do not scan arbitrary body dates or invent authors from file names.
+- Gate verification/login pages, conflicting IDs, missing fields, mojibake and ambiguous dates. CNKI fallback uses rename only so the source PDF bytes and file ID remain unchanged. No new Python dependencies.
+- Runtime deployment must update the registered AppData helper copy and add cnki.py to WINDOWS_PDF_FILES so installation and removal handle it. An older installed XPI can overwrite a manual runtime update at next startup; install 0.8.3 to persist it.
+- Test scripts/test_cnki_rename.py covers the priority and safe-failure matrix; keep existing Windows PDF regressions passing. No GitHub release without user request.
+
+## DOI URL Recovery (0.8.2)
+
+- Applies to ZotLink's bundled Windows PDF commands, not the separately developed PDF-DOI tool. Do not change the neighboring project.
+- Nonempty PDF Info/XMP doi wins; absent doi permits resolver-URL recovery, then existing workflow fallback. An invalid nonempty doi must not be silently replaced by a valid URL. Only accept HTTP(S) doi.org/dx.doi.org URLs; decode path, ignore query/fragment.
+- Zotero metadata writing may use parent DOI only after PDF metadata sources fail; never overwrite the Zotero item DOI automatically. Citation rename uses the effective PDF DOI, rejects a mismatched returned DOI and ignores a cache belonging to another DOI.
+- Metadata-only import remains read-only until an enabled write operation is performed; do not add full-text DOI recognition to folder import.
+- Tests: test_windows_pdf.py, test-doi-url.js (embedded scripts on real synthetic PDFs), and test-doi-priority.js (Zotero call chain). This feature awaits user acceptance; retain the 0.8.x test version series.
+
+## Collection Add Folder Creation (0.8.1)
+
+- 用户验收：2026-10-21 确认实测可用。已记入 VERSION_LOG 下一版更新预告；当前仅记录，不自动升版、打包或发布 GitHub。
+
+- Existing collection notifier supplies the newly added IDs. Create directories only for those IDs in the refreshed valid personal-library snapshot; do not infer new collections from all paths missing on disk.
+- Creation is idempotent, uses the existing path sanitization and configured root, and does not enter the folder-move or PDF-import pipeline. Bulk reconstruction can emit the same notifications safely.
+- Regression: scripts/test-new-collection-folder.js covers nested paths, duplicate IDs, same-named children under different parents, absent snapshot records, unset root and failures.
+
 本文件记录 ZotLink 开发中容易反复踩坑的 Zotero 状态冲突、边界条件和排查原则。它面向后续开发，不是用户功能手册。
 
 ## README 待补充：首次使用建议
@@ -23,9 +55,12 @@
 
 ## 版本规则
 
+- 新增功能在用户实际验证通过之前，继续沿用当前 minor，仅递增 patch（例如 0.8.1、0.8.2）。自动化测试通过不等于用户验收，不能据此提前升为 0.9.0。
+- 用户明确确认功能可用、准备归入正式功能版本时，再增加 minor 并将 patch 归零；重大版本增加 major。未经用户要求，不推送 GitHub 或发布 Release。
+
 - `0.x.0` 用于发布一组边界明确的新功能，例如 `0.4.0`。
 - 同一功能阶段的调试、诊断和修复从 `0.x.1` 开始逐次增加 `0.0.1`，例如 `0.4.1`、`0.4.2`。
-- 下一组明确的新功能进入下一个 `0.(x+1).0`，而不是继续占用上一功能阶段的调试版本号。
+- 下一组明确的新功能经用户验收并确认正式发布后，才进入下一个 `0.(x+1).0`；开发与试用期间继续使用当前功能阶段的 patch 版本。
 - 每次功能或行为更新都同步更新 `USER_MANUAL.md` 的适用版本与对应稳定功能编号。
 
 ## 分类文件夹合并与空目录清理
